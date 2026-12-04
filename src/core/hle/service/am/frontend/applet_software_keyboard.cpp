@@ -251,63 +251,24 @@ void SoftwareKeyboard::InitializeForeground() {
     const auto initial_string_length =
         static_cast<std::size_t>(swkbd_config_common.initial_string_length);
 
-    if (swkbd_config_common.use_utf8) {
-        if (initial_string_offset > work_buffer.size() ||
-            initial_string_length > work_buffer.size() - initial_string_offset) {
-            LOG_ERROR(Service_AM,
-                      "Invalid UTF-8 software keyboard initial string bounds: offset={}, "
-                      "length={}, buffer_size={}",
-                      initial_string_offset, initial_string_length, work_buffer.size());
-            return;
-        }
-
-        const auto* initial_string_data = work_buffer.data() + initial_string_offset;
-        const std::string_view initial_string_bytes{
-            reinterpret_cast<const char*>(initial_string_data), initial_string_length};
-        const bool has_embedded_null =
-            initial_string_bytes.find('\0') != std::string_view::npos;
-        const bool has_utf8_terminator =
-            initial_string_offset + initial_string_length < work_buffer.size() &&
-            initial_string_data[initial_string_length] == 0;
-
-        if (!has_embedded_null && has_utf8_terminator) {
-            const auto initial_string = Common::StringFromFixedZeroTerminatedBuffer(
-                initial_string_bytes, initial_string_length);
-            initial_text = Common::UTF8ToUTF16(initial_string);
-        } else {
-            if (initial_string_length >
-                (work_buffer.size() - initial_string_offset) / sizeof(char16_t)) {
-                LOG_ERROR(Service_AM,
-                          "Invalid software keyboard initial string bounds: offset={}, "
-                          "length={}, buffer_size={}",
-                          initial_string_offset, initial_string_length, work_buffer.size());
-                return;
-            }
-
-            std::vector<char16_t> initial_string(initial_string_length);
-            std::memcpy(initial_string.data(), initial_string_data,
-                        initial_string_length * sizeof(char16_t));
-            initial_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-                initial_string.data(), initial_string.size());
-        }
-    } else {
-        if (initial_string_offset > work_buffer.size() ||
-            initial_string_length >
-                (work_buffer.size() - initial_string_offset) / sizeof(char16_t)) {
-            LOG_ERROR(Service_AM,
-                      "Invalid UTF-16 software keyboard initial string bounds: offset={}, "
-                      "length={}, buffer_size={}",
-                      initial_string_offset, initial_string_length, work_buffer.size());
-            return;
-        }
-
-        std::vector<char16_t> initial_string(initial_string_length);
-        std::memcpy(initial_string.data(), work_buffer.data() + initial_string_offset,
-                    initial_string_length * sizeof(char16_t));
-
-        initial_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(initial_string.data(),
-                                                                        initial_string.size());
+    if (initial_string_offset > work_buffer.size() ||
+        initial_string_length >
+            (work_buffer.size() - initial_string_offset) / sizeof(char16_t)) {
+        LOG_ERROR(Service_AM,
+                  "Invalid UTF-16 software keyboard initial string bounds: offset={}, "
+                  "length={}, buffer_size={}",
+                  initial_string_offset, initial_string_length, work_buffer.size());
+        initial_text.clear();
+        InitializeFrontendNormalKeyboard();
+        return;
     }
+
+    std::vector<char16_t> initial_string(initial_string_length);
+    std::memcpy(initial_string.data(), work_buffer.data() + initial_string_offset,
+                initial_string_length * sizeof(char16_t));
+
+    initial_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(initial_string.data(),
+                                                                    initial_string.size());
 
     LOG_DEBUG(Service_AM, "\nInitial Text: {}", Common::UTF16ToUTF8(initial_text));
 
