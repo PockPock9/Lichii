@@ -100,6 +100,7 @@ add_executable(tests
     core/cheat_parser.cpp
     core/builtin_font_glyphs.cpp
     core/error_applet_code.cpp
+    core/swkbd_config_140010.cpp
     core/system_test_context.cpp
     core/system_test_context.h
     video_core/ampere_branch_modifiers.cpp
