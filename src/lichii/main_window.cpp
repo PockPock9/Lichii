@@ -207,6 +207,7 @@ static void KeepOnScreen(QWidget* window) {
 // Frontend //
 #include "frontend_common/play_time_manager.h"
 #include "frontend_common/recommended_settings.h"
+#include "frontend_common/save_sync.h"
 
 #ifdef ENABLE_UPDATE_CHECKER
 #include "frontend_common/update_checker.h"
@@ -2997,6 +2998,11 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
+    SyncSaveBeforeBoot(title_id);
+    if (close_pending) {
+        return;
+    }
+
     QElapsedTimer load_timer;
     load_timer.start();
     if (!LoadROM(filename, params)) {
@@ -3521,6 +3527,7 @@ void MainWindow::OnEmulationStopped() {
     Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
     QtCommon::system->HIDCore().ReloadInputDevices();
     UpdateStatusButtons();
+    SyncSaveAfterStop();
     LOG_INFO(Frontend, "Emulation cleanup completed");
     if (close_pending) {
         QTimer::singleShot(0, this, &QWidget::close);
@@ -7744,6 +7751,113 @@ bool MainWindow::ConfirmClose() {
                        tr("Close"), QStringLiteral("x"), &close_confirmation);
 }
 
+void MainWindow::SyncSaveBeforeBoot(u64 title_id) {
+    save_sync_title_id = 0;
+    if (!Settings::values.save_sync_enabled.GetValue() || title_id == 0) {
+        return;
+    }
+    // The last game's upload must finish first: it may be this game's save.
+    WaitForSaveSync();
+
+    const auto user = QtCommon::system->GetProfileManager().GetUser(
+        static_cast<std::size_t>(Settings::values.current_user.GetValue()));
+    if (!user) {
+        return;
+    }
+    std::string error;
+    std::shared_ptr<SaveSync::Store> store = SaveSync::MakeConfiguredStore(error);
+    if (!store) {
+        LOG_WARNING(Frontend, "Save sync is off for this game: {}", error);
+        statusBar()->showMessage(
+            tr("Save sync is off for this game: %1").arg(QString::fromStdString(error)), 30000);
+        return;
+    }
+
+    // The game hasn't opened its save yet, so the synced one can replace it safely. Not
+    // cancellable: a download finishing after the game starts would change files in use.
+    QProgressDialog progress(tr("Syncing save data..."), QString{}, 0, 0, this);
+    progress.setWindowModality(Qt::ApplicationModal);
+    progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
+    progress.setCancelButton(nullptr);
+    progress.setMinimumDuration(500);
+    QFutureWatcher<SaveSync::Result> watcher;
+    QEventLoop loop;
+    connect(&watcher, &QFutureWatcher<SaveSync::Result>::finished, &loop, &QEventLoop::quit);
+    watcher.setFuture(QtConcurrent::run([store, title_id, user = *user] {
+        return SaveSync::SyncTitle(*store, title_id, user);
+    }));
+    loop.exec();
+    const auto result = watcher.result();
+
+    // Sync again when the game stops, even after a failure here: the three-way check then
+    // decides what to send.
+    save_sync_title_id = title_id;
+    save_sync_user = *user;
+
+    if (result.outcome == SaveSync::Outcome::Failed) {
+        LOG_WARNING(Frontend, "Save sync before {:016X} failed: {}", title_id, result.message);
+        statusBar()->showMessage(tr("Save sync failed; playing with this device's save: %1")
+                                     .arg(QString::fromStdString(result.message)),
+                                 30000);
+    } else if (result.outcome == SaveSync::Outcome::Downloaded ||
+               result.outcome == SaveSync::Outcome::Skipped || result.conflict) {
+        statusBar()->showMessage(QString::fromStdString(result.message), 30000);
+    }
+}
+
+void MainWindow::SyncSaveAfterStop() {
+    const auto title_id = std::exchange(save_sync_title_id, 0);
+    if (title_id == 0 || !Settings::values.save_sync_enabled.GetValue()) {
+        return;
+    }
+    std::string error;
+    std::shared_ptr<SaveSync::Store> store = SaveSync::MakeConfiguredStore(error);
+    if (!store) {
+        LOG_WARNING(Frontend, "Save sync after {:016X} skipped: {}", title_id, error);
+        return;
+    }
+    WaitForSaveSync();
+    const auto user = save_sync_user;
+    auto future = QtConcurrent::run([store, title_id, user] {
+        const auto result = SaveSync::SyncTitle(*store, title_id, user);
+        if (result.outcome == SaveSync::Outcome::Failed) {
+            LOG_WARNING(Frontend, "Save sync after {:016X} failed: {}", title_id, result.message);
+        }
+        return result;
+    });
+    // Report on the UI thread when it ends.
+    auto* reporter = new QFutureWatcher<SaveSync::Result>(this);
+    connect(reporter, &QFutureWatcher<SaveSync::Result>::finished, this, [this, reporter] {
+        const auto result = reporter->result();
+        reporter->deleteLater();
+        if (result.outcome == SaveSync::Outcome::Failed) {
+            statusBar()->showMessage(tr("Save sync failed: %1")
+                                         .arg(QString::fromStdString(result.message)),
+                                     30000);
+        } else if (result.conflict || result.outcome == SaveSync::Outcome::Uploaded) {
+            statusBar()->showMessage(QString::fromStdString(result.message), 15000);
+        }
+    });
+    reporter->setFuture(future);
+    save_sync_watcher.setFuture(QFuture<void>{future});
+}
+
+void MainWindow::WaitForSaveSync() {
+    if (!save_sync_watcher.isRunning()) {
+        return;
+    }
+    QProgressDialog progress(tr("Finishing save sync..."), QString{}, 0, 0, this);
+    progress.setWindowModality(Qt::ApplicationModal);
+    progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
+    progress.setCancelButton(nullptr);
+    progress.setMinimumDuration(500);
+    QEventLoop loop;
+    connect(&save_sync_watcher, &QFutureWatcher<void>::finished, &loop, &QEventLoop::quit);
+    if (save_sync_watcher.isRunning()) {
+        loop.exec();
+    }
+}
+
 void MainWindow::closeEvent(QCloseEvent* event) {
     if (!close_pending && !ConfirmClose()) {
         // A declined close leaves nothing pending: later closes ask again.
@@ -7769,6 +7883,7 @@ void MainWindow::closeEvent(QCloseEvent* event) {
         return;
     }
     LOG_INFO(Frontend, "Closing frontend after emulation cleanup");
+    WaitForSaveSync();
 
     UpdateUISettings();
     game_list->SaveInterfaceLayout();

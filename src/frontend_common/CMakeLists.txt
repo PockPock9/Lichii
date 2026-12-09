@@ -19,7 +19,9 @@ add_library(frontend_common STATIC
     settings_generator.h settings_generator.cpp
     update_installer.h update_installer.cpp
     mod_manager.h mod_manager.cpp
-    nx_archive.h nx_archive.cpp)
+    nx_archive.h nx_archive.cpp
+    save_sync.h save_sync.cpp
+    save_sync_store.h save_sync_store.cpp)
 
 if (ENABLE_UPDATE_CHECKER)
     target_link_libraries(frontend_common PRIVATE httplib::httplib)

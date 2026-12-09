@@ -6,9 +6,20 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <stop_token>
+#include <QFutureWatcher>
 #include <QWidget>
 
+#include "frontend_common/save_sync_store.h"
+
+class QCheckBox;
+class QComboBox;
+class QGroupBox;
+class QLabel;
 class QLineEdit;
+class QPushButton;
+class QToolButton;
 
 namespace Ui {
 class ConfigureFilesystem;
@@ -44,5 +55,25 @@ private:
     void ResetMetadata();
     void UpdateEnabledControls();
 
+    void BuildSaveSync();
+    void UpdateSaveSyncControls();
+    void OnGoogleSignInClicked();
+
     std::unique_ptr<Ui::ConfigureFilesystem> ui;
+
+    QGroupBox* save_sync_group{};
+    QCheckBox* save_sync_enabled{};
+    QComboBox* save_sync_backend{};
+    QLabel* save_sync_folder_label{};
+    QLineEdit* save_sync_folder{};
+    QToolButton* save_sync_folder_button{};
+    QLabel* google_client_id_label{};
+    QLineEdit* google_client_id{};
+    QLabel* google_client_secret_label{};
+    QLineEdit* google_client_secret{};
+    QLabel* google_status{};
+    QPushButton* google_sign_in{};
+    QLabel* save_sync_help{};
+    QFutureWatcher<SaveSync::StoreResult> google_watcher;
+    std::optional<std::stop_source> google_sign_in_stop;
 };

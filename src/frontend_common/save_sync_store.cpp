@@ -1,0 +1,598 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <array>
+#include <atomic>
+#include <cctype>
+#include <chrono>
+#include <condition_variable>
+#include <fstream>
+#include <map>
+#include <thread>
+
+#include <fmt/format.h>
+#include <nlohmann/json.hpp>
+
+#include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
+#include "common/httplib.h"
+#include "common/logging.h"
+#include "common/nextendo.h"
+#include "common/net/ca_store.h"
+#include "common/settings.h"
+#include "frontend_common/save_sync_store.h"
+
+namespace SaveSync {
+
+namespace {
+
+namespace FS = Common::FS;
+
+s64 NowMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+std::string TitleName(u64 title_id) {
+    return fmt::format("{:016X}", title_id);
+}
+
+bool ReadWholeFile(const std::filesystem::path& path, std::string& out) {
+    std::ifstream file{path, std::ios::binary};
+    if (!file) {
+        return false;
+    }
+    out.assign(std::istreambuf_iterator<char>{file}, std::istreambuf_iterator<char>{});
+    return !file.bad();
+}
+
+/// Writes beside the target and renames over it, so a reader (or a sync app) never sees half a
+/// file.
+bool WriteFileAtomic(const std::filesystem::path& path, std::string_view data) {
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    auto temp = path;
+    temp += ".tmp";
+    {
+        std::ofstream file{temp, std::ios::binary | std::ios::trunc};
+        if (!file) {
+            return false;
+        }
+        file.write(data.data(), static_cast<std::streamsize>(data.size()));
+        if (!file) {
+            return false;
+        }
+    }
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
+}
+
+nlohmann::json MetaToJson(const RemoteMeta& meta) {
+    return {{"hash", meta.hash},
+            {"modified_ms", std::to_string(meta.modified_ms)},
+            {"device", meta.device}};
+}
+
+std::optional<RemoteMeta> MetaFromJson(const nlohmann::json& json) {
+    if (!json.is_object() || !json.contains("hash") || !json["hash"].is_string()) {
+        return std::nullopt;
+    }
+    RemoteMeta meta;
+    meta.hash = json["hash"].get<std::string>();
+    try {
+        if (const auto it = json.find("modified_ms"); it != json.end()) {
+            meta.modified_ms = it->is_string() ? std::stoll(it->get<std::string>())
+                                               : it->get<s64>();
+        }
+    } catch (...) {
+        meta.modified_ms = 0;
+    }
+    if (const auto it = json.find("device"); it != json.end() && it->is_string()) {
+        meta.device = it->get<std::string>();
+    }
+    return meta;
+}
+
+} // namespace
+
+// ---------------------------------------------------------------------------------------------
+// Folder store
+//
+// Layout: <root>/Lichii Save Sync/<TITLE>.lsave and <TITLE>.json. The JSON is written after the
+// blob, and Download checks the blob against it, so a blob a sync app has not finished copying
+// is never taken.
+
+FolderStore::FolderStore(std::filesystem::path root_)
+    : root{std::move(root_) / "Lichii Save Sync"} {}
+
+StoreResult FolderStore::GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) {
+    meta.reset();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root.parent_path(), ec)) {
+        return StoreResult::Fail(
+            fmt::format("The save sync folder {} is not available.",
+                        FS::PathToUTF8String(root.parent_path())));
+    }
+    const auto meta_path = root / (TitleName(title_id) + ".json");
+    if (!std::filesystem::exists(meta_path, ec)) {
+        return {};
+    }
+    std::string text;
+    if (!ReadWholeFile(meta_path, text)) {
+        return StoreResult::Fail("Could not read the synced save information.");
+    }
+    const auto json = nlohmann::json::parse(text, nullptr, false);
+    meta = MetaFromJson(json);
+    if (!meta) {
+        return StoreResult::Fail("The synced save information is damaged.");
+    }
+    return {};
+}
+
+StoreResult FolderStore::Download(u64 title_id, std::string& blob) {
+    if (!ReadWholeFile(root / (TitleName(title_id) + ".lsave"), blob)) {
+        return StoreResult::Fail("Could not read the synced save.");
+    }
+    return {};
+}
+
+StoreResult FolderStore::Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) {
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root.parent_path(), ec)) {
+        return StoreResult::Fail(
+            fmt::format("The save sync folder {} is not available.",
+                        FS::PathToUTF8String(root.parent_path())));
+    }
+    if (!WriteFileAtomic(root / (TitleName(title_id) + ".lsave"), blob)) {
+        return StoreResult::Fail("Could not write the save to the sync folder.");
+    }
+    if (!WriteFileAtomic(root / (TitleName(title_id) + ".json"), MetaToJson(meta).dump(2))) {
+        return StoreResult::Fail("Could not write the save information to the sync folder.");
+    }
+    return {};
+}
+
+// ---------------------------------------------------------------------------------------------
+// Google Drive store
+
+namespace {
+
+constexpr std::string_view ApiHost = "https://www.googleapis.com";
+constexpr std::string_view OAuthHost = "https://oauth2.googleapis.com";
+constexpr std::string_view AuthorizeUrl = "https://accounts.google.com/o/oauth2/v2/auth";
+constexpr std::string_view DriveScope = "https://www.googleapis.com/auth/drive.appdata";
+constexpr int TimeoutSeconds = 30;
+// Large saves upload in one request; give it room on slow links.
+constexpr int TransferTimeoutSeconds = 300;
+
+std::filesystem::path TokenPath() {
+    return FS::GetEdenPath(FS::EdenPath::ConfigDir) / "save_sync_google.json";
+}
+
+std::mutex token_file_mutex;
+
+std::string LoadRefreshToken() {
+    std::scoped_lock lock{token_file_mutex};
+    std::string text;
+    if (!ReadWholeFile(TokenPath(), text)) {
+        return {};
+    }
+    const auto json = nlohmann::json::parse(text, nullptr, false);
+    if (!json.is_object() || !json.contains("refresh_token") ||
+        !json["refresh_token"].is_string()) {
+        return {};
+    }
+    return json["refresh_token"].get<std::string>();
+}
+
+bool StoreRefreshToken(const std::string& refresh_token) {
+    std::scoped_lock lock{token_file_mutex};
+    const nlohmann::json json{{"refresh_token", refresh_token}};
+    if (!WriteFileAtomic(TokenPath(), json.dump())) {
+        return false;
+    }
+    // Only the owner needs to read it; best effort, Windows keeps the profile folder private.
+    std::error_code ec;
+    std::filesystem::permissions(TokenPath(),
+                                 std::filesystem::perms::owner_read |
+                                     std::filesystem::perms::owner_write,
+                                 std::filesystem::perm_options::replace, ec);
+    return true;
+}
+
+void ForgetRefreshToken() {
+    std::scoped_lock lock{token_file_mutex};
+    std::error_code ec;
+    std::filesystem::remove(TokenPath(), ec);
+}
+
+httplib::Client MakeClient(std::string_view host, int timeout_seconds) {
+    httplib::Client client{std::string{host}};
+    client.set_connection_timeout(TimeoutSeconds);
+    client.set_read_timeout(timeout_seconds);
+    client.set_write_timeout(timeout_seconds);
+    Common::Net::ConfigureCaStore(client);
+    return client;
+}
+
+std::string PercentEncode(std::string_view text) {
+    std::string out;
+    for (const char c : text) {
+        const auto u = static_cast<unsigned char>(c);
+        if (std::isalnum(u) || c == '-' || c == '.' || c == '_' || c == '~') {
+            out += c;
+        } else {
+            out += fmt::format("%{:02X}", u);
+        }
+    }
+    return out;
+}
+
+std::optional<std::string> RandomState() {
+    // A PKCE verifier is 32 random bytes from OpenSSL, base64url encoded: a fine state value.
+    auto random = Common::Nextendo::MakePkce();
+    if (!random) {
+        return std::nullopt;
+    }
+    return std::move(random->verifier);
+}
+
+/// A short reason from a failed Google response, without echoing tokens.
+std::string DescribeFailure(const httplib::Result& result, std::string_view action) {
+    if (!result) {
+        return fmt::format("Could not reach Google to {} ({}).", action,
+                           httplib::to_string(result.error()));
+    }
+    std::string detail;
+    const auto json = nlohmann::json::parse(result->body, nullptr, false);
+    if (json.is_object()) {
+        if (const auto it = json.find("error_description"); it != json.end() && it->is_string()) {
+            detail = it->get<std::string>();
+        } else if (const auto err = json.find("error"); err != json.end()) {
+            if (err->is_string()) {
+                detail = err->get<std::string>();
+            } else if (err->is_object() && err->contains("message") &&
+                       (*err)["message"].is_string()) {
+                detail = (*err)["message"].get<std::string>();
+            }
+        }
+    }
+    if (detail.empty()) {
+        return fmt::format("Google refused to {} (HTTP {}).", action, result->status);
+    }
+    return fmt::format("Google refused to {} (HTTP {}): {}", action, result->status, detail);
+}
+
+bool IsInvalidGrant(const httplib::Result& result) {
+    if (!result || result->status != 400) {
+        return false;
+    }
+    const auto json = nlohmann::json::parse(result->body, nullptr, false);
+    return json.is_object() && json.value("error", std::string{}) == "invalid_grant";
+}
+
+} // namespace
+
+GoogleDriveStore::GoogleDriveStore(std::string client_id_, std::string client_secret_)
+    : client_id{std::move(client_id_)}, client_secret{std::move(client_secret_)} {}
+
+StoreResult GoogleDriveStore::EnsureAccessToken() {
+    std::scoped_lock lock{token_mutex};
+    // Refresh a minute early so a request never starts with a token about to expire.
+    if (!access_token.empty() && NowMs() < access_expires_ms - 60'000) {
+        return {};
+    }
+    const auto refresh_token = LoadRefreshToken();
+    if (refresh_token.empty()) {
+        return StoreResult::Fail("Sign in to Google Drive in Settings > Filesystem > Save Sync.");
+    }
+    auto client = MakeClient(OAuthHost, TimeoutSeconds);
+    const httplib::Params form{
+        {"grant_type", "refresh_token"},
+        {"refresh_token", refresh_token},
+        {"client_id", client_id},
+        {"client_secret", client_secret},
+    };
+    const auto result = client.Post("/token", form);
+    if (IsInvalidGrant(result)) {
+        // Revoked in the Google account, or expired: only a new sign-in helps.
+        ForgetRefreshToken();
+        return StoreResult::Fail(
+            "The Google Drive sign-in has expired or was removed. Sign in again in Settings.");
+    }
+    if (!result || result->status != 200) {
+        return StoreResult::Fail(DescribeFailure(result, "renew the Google Drive sign-in"));
+    }
+    const auto json = nlohmann::json::parse(result->body, nullptr, false);
+    if (!json.is_object() || !json.contains("access_token") ||
+        !json["access_token"].is_string()) {
+        return StoreResult::Fail("Google sent an unexpected sign-in response.");
+    }
+    access_token = json["access_token"].get<std::string>();
+    access_expires_ms = NowMs() + json.value("expires_in", s64{3600}) * 1000;
+    return {};
+}
+
+StoreResult GoogleDriveStore::FindFile(u64 title_id, std::optional<std::string>& file_id,
+                                       std::optional<RemoteMeta>* meta) {
+    file_id.reset();
+    if (meta) {
+        meta->reset();
+    }
+    if (auto token = EnsureAccessToken(); !token.ok) {
+        return token;
+    }
+    auto client = MakeClient(ApiHost, TimeoutSeconds);
+    const auto query = fmt::format("name = '{}.lsave' and trashed = false", TitleName(title_id));
+    const auto path = fmt::format("/drive/v3/files?spaces=appDataFolder&pageSize=10"
+                                  "&orderBy=modifiedTime%20desc"
+                                  "&fields=files(id%2CappProperties)&q={}",
+                                  PercentEncode(query));
+    const httplib::Headers headers{{"Authorization", "Bearer " + access_token}};
+    const auto result = client.Get(path, headers);
+    if (!result || result->status != 200) {
+        return StoreResult::Fail(DescribeFailure(result, "list synced saves"));
+    }
+    const auto json = nlohmann::json::parse(result->body, nullptr, false);
+    if (!json.is_object() || !json.contains("files") || !json["files"].is_array()) {
+        return StoreResult::Fail("Google Drive sent an unexpected file list.");
+    }
+    // Two devices creating the same save at once can leave two files: the newest is the one
+    // that counts, and the next upload replaces it.
+    for (const auto& file : json["files"]) {
+        if (!file.contains("id") || !file["id"].is_string()) {
+            continue;
+        }
+        file_id = file["id"].get<std::string>();
+        if (meta && file.contains("appProperties")) {
+            *meta = MetaFromJson(file["appProperties"]);
+        }
+        break;
+    }
+    return {};
+}
+
+StoreResult GoogleDriveStore::GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) {
+    std::optional<std::string> file_id;
+    auto result = FindFile(title_id, file_id, &meta);
+    if (result.ok && file_id && !meta) {
+        return StoreResult::Fail("The synced save on Google Drive has no save information.");
+    }
+    return result;
+}
+
+StoreResult GoogleDriveStore::Download(u64 title_id, std::string& blob) {
+    std::optional<std::string> file_id;
+    if (auto found = FindFile(title_id, file_id, nullptr); !found.ok) {
+        return found;
+    }
+    if (!file_id) {
+        return StoreResult::Fail("The synced save is no longer on Google Drive.");
+    }
+    auto client = MakeClient(ApiHost, TransferTimeoutSeconds);
+    const httplib::Headers headers{{"Authorization", "Bearer " + access_token}};
+    const auto result =
+        client.Get(fmt::format("/drive/v3/files/{}?alt=media", PercentEncode(*file_id)), headers);
+    if (!result || result->status != 200) {
+        return StoreResult::Fail(DescribeFailure(result, "download the save"));
+    }
+    blob = std::move(result->body);
+    return {};
+}
+
+StoreResult GoogleDriveStore::Upload(u64 title_id, const RemoteMeta& meta,
+                                     const std::string& blob) {
+    std::optional<std::string> file_id;
+    if (auto found = FindFile(title_id, file_id, nullptr); !found.ok) {
+        return found;
+    }
+    auto client = MakeClient(ApiHost, TimeoutSeconds);
+    const httplib::Headers headers{
+        {"Authorization", "Bearer " + access_token},
+        {"X-Upload-Content-Type", "application/octet-stream"},
+        {"X-Upload-Content-Length", std::to_string(blob.size())},
+    };
+
+    // A resumable session takes saves of any size; a multipart upload stops at 5 MB.
+    nlohmann::json metadata{{"appProperties", MetaToJson(meta)}};
+    httplib::Result session;
+    if (file_id) {
+        session = client.Patch(fmt::format("/upload/drive/v3/files/{}?uploadType=resumable",
+                                           PercentEncode(*file_id)),
+                               headers, metadata.dump(), "application/json; charset=UTF-8");
+    } else {
+        metadata["name"] = TitleName(title_id) + ".lsave";
+        metadata["parents"] = nlohmann::json::array({"appDataFolder"});
+        session = client.Post("/upload/drive/v3/files?uploadType=resumable", headers,
+                              metadata.dump(), "application/json; charset=UTF-8");
+    }
+    if (!session || session->status != 200) {
+        return StoreResult::Fail(DescribeFailure(session, "start the save upload"));
+    }
+    const auto location = session->get_header_value("Location");
+    if (!location.starts_with(ApiHost)) {
+        return StoreResult::Fail("Google Drive sent an unexpected upload address.");
+    }
+
+    auto upload_client = MakeClient(ApiHost, TransferTimeoutSeconds);
+    const auto result =
+        upload_client.Put(location.substr(ApiHost.size()),
+                          httplib::Headers{{"Authorization", "Bearer " + access_token}}, blob,
+                          "application/octet-stream");
+    if (!result || (result->status != 200 && result->status != 201)) {
+        return StoreResult::Fail(DescribeFailure(result, "upload the save"));
+    }
+    return {};
+}
+
+namespace GoogleDrive {
+
+bool IsSignedIn() {
+    return !LoadRefreshToken().empty();
+}
+
+StoreResult SignIn(const std::string& client_id, const std::string& client_secret,
+                   const std::function<void(const std::string&)>& open_url,
+                   std::stop_token stop) {
+    if (client_id.empty() || client_secret.empty()) {
+        return StoreResult::Fail("Enter the Google OAuth client ID and secret first.");
+    }
+    static std::atomic_bool running{false};
+    if (running.exchange(true)) {
+        return StoreResult::Fail("A Google Drive sign-in is already running.");
+    }
+    struct Running {
+        ~Running() {
+            running = false;
+        }
+    } running_guard;
+
+    const auto pkce = Common::Nextendo::MakePkce();
+    const auto state = RandomState();
+    if (!pkce || !state) {
+        return StoreResult::Fail("Lichii could not generate a random sign-in key.");
+    }
+
+    std::mutex mutex;
+    std::condition_variable_any cv;
+    std::optional<std::string> code;
+    std::optional<std::string> denied;
+
+    httplib::Server server;
+    // Google redirects desktop clients to the loopback address on any port (RFC 8252).
+    server.Get("/", [&](const httplib::Request& request, httplib::Response& response) {
+        if (request.get_param_value("state") != *state) {
+            response.status = 400;
+            response.set_content("This sign-in reply is not for Lichii's current sign-in.",
+                                 "text/plain; charset=utf-8");
+            return;
+        }
+        std::scoped_lock lock{mutex};
+        if (request.has_param("error")) {
+            denied = request.get_param_value("error");
+            response.set_content("Google Drive sign-in was not completed. You can close this "
+                                 "tab and go back to Lichii.",
+                                 "text/plain; charset=utf-8");
+        } else {
+            code = request.get_param_value("code");
+            response.set_content("Signed in to Google Drive. You can close this tab and go "
+                                 "back to Lichii.",
+                                 "text/plain; charset=utf-8");
+        }
+        cv.notify_all();
+    });
+    const int port = server.bind_to_any_port("127.0.0.1");
+    if (port <= 0) {
+        return StoreResult::Fail("Lichii could not listen for the sign-in reply on 127.0.0.1.");
+    }
+    std::thread listener{[&server] { void(server.listen_after_bind()); }};
+    struct Listening {
+        ~Listening() {
+            server.stop();
+            thread.join();
+        }
+        httplib::Server& server;
+        std::thread& thread;
+    } listening{server, listener};
+    server.wait_until_ready();
+
+    const auto redirect_uri = fmt::format("http://127.0.0.1:{}", port);
+    open_url(fmt::format("{}?response_type=code&client_id={}&redirect_uri={}&scope={}"
+                         "&state={}&code_challenge={}&code_challenge_method=S256"
+                         "&access_type=offline&prompt=consent",
+                         AuthorizeUrl, PercentEncode(client_id), PercentEncode(redirect_uri),
+                         PercentEncode(DriveScope), PercentEncode(*state),
+                         PercentEncode(pkce->challenge)));
+
+    {
+        std::unique_lock lock{mutex};
+        cv.wait_for(lock, stop, std::chrono::minutes{5},
+                    [&] { return code.has_value() || denied.has_value(); });
+        if (denied) {
+            return StoreResult::Fail(*denied == "access_denied"
+                                         ? "Google Drive access was declined."
+                                         : "Google sign-in failed: " + *denied);
+        }
+        if (!code) {
+            return StoreResult::Fail(stop.stop_requested() ? "Sign-in was cancelled."
+                                                           : "Sign-in timed out.");
+        }
+    }
+
+    auto client = MakeClient(OAuthHost, TimeoutSeconds);
+    const httplib::Params form{
+        {"grant_type", "authorization_code"}, {"code", *code},
+        {"client_id", client_id},             {"client_secret", client_secret},
+        {"redirect_uri", redirect_uri},       {"code_verifier", pkce->verifier},
+    };
+    const auto result = client.Post("/token", form);
+    if (!result || result->status != 200) {
+        return StoreResult::Fail(DescribeFailure(result, "finish the sign-in"));
+    }
+    const auto json = nlohmann::json::parse(result->body, nullptr, false);
+    if (!json.is_object() || !json.contains("refresh_token") ||
+        !json["refresh_token"].is_string()) {
+        return StoreResult::Fail("Google did not grant offline access, so Lichii can't sync in "
+                                 "the background. Try signing in again.");
+    }
+    const auto scope = json.value("scope", std::string{});
+    if (scope.find(DriveScope) == std::string::npos) {
+        return StoreResult::Fail("Google Drive access was not granted. Allow Lichii to see its "
+                                 "own configuration data when Google asks.");
+    }
+    if (!StoreRefreshToken(json["refresh_token"].get<std::string>())) {
+        return StoreResult::Fail("Lichii could not store the Google Drive sign-in.");
+    }
+    LOG_INFO(Frontend, "Signed in to Google Drive for save sync");
+    return {};
+}
+
+void SignOut() {
+    const auto refresh_token = LoadRefreshToken();
+    ForgetRefreshToken();
+    if (refresh_token.empty()) {
+        return;
+    }
+    auto client = MakeClient(OAuthHost, TimeoutSeconds);
+    const auto result = client.Post("/revoke", httplib::Params{{"token", refresh_token}});
+    if (!result || result->status != 200) {
+        LOG_WARNING(Frontend, "Google did not confirm the save sync sign-out: {}",
+                    DescribeFailure(result, "revoke the sign-in"));
+    }
+}
+
+} // namespace GoogleDrive
+
+std::unique_ptr<Store> MakeConfiguredStore(std::string& error) {
+    const auto& backend = Settings::values.save_sync_backend.GetValue();
+    if (backend == "folder") {
+        const auto& folder = Settings::values.save_sync_folder.GetValue();
+        if (folder.empty()) {
+            error = "Choose a save sync folder in Settings > Filesystem.";
+            return nullptr;
+        }
+        return std::make_unique<FolderStore>(FS::ToU8String(folder));
+    }
+    if (backend == "google_drive") {
+        const auto& id = Settings::values.save_sync_google_client_id.GetValue();
+        const auto& secret = Settings::values.save_sync_google_client_secret.GetValue();
+        if (id.empty() || secret.empty()) {
+            error = "Enter the Google OAuth client in Settings > Filesystem > Save Sync.";
+            return nullptr;
+        }
+        if (!GoogleDrive::IsSignedIn()) {
+            error = "Sign in to Google Drive in Settings > Filesystem > Save Sync.";
+            return nullptr;
+        }
+        return std::make_unique<GoogleDriveStore>(id, secret);
+    }
+    error = fmt::format("Unknown save sync storage '{}'.", backend);
+    return nullptr;
+}
+
+} // namespace SaveSync

@@ -3,10 +3,22 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <filesystem>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QCoreApplication>
+#include <QDesktopServices>
 #include <QFileDialog>
+#include <QGridLayout>
+#include <QGroupBox>
+#include <QLabel>
 #include <QMessageBox>
 #include <QProgressDialog>
+#include <QPushButton>
+#include <QToolButton>
+#include <QUrl>
+#include <QtConcurrentRun>
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/settings.h"
@@ -19,6 +31,7 @@
 ConfigureFilesystem::ConfigureFilesystem(QWidget* parent)
     : QWidget(parent), ui(std::make_unique<Ui::ConfigureFilesystem>()) {
     ui->setupUi(this);
+    BuildSaveSync();
     SetConfiguration();
 
     connect(ui->nand_directory_button, &QToolButton::pressed, this,
@@ -42,7 +55,12 @@ ConfigureFilesystem::ConfigureFilesystem(QWidget* parent)
             &ConfigureFilesystem::UpdateEnabledControls);
 }
 
-ConfigureFilesystem::~ConfigureFilesystem() = default;
+ConfigureFilesystem::~ConfigureFilesystem() {
+    // The sign-in owns copies of everything it uses; stop it waiting for the browser.
+    if (google_sign_in_stop) {
+        google_sign_in_stop->request_stop();
+    }
+}
 
 void ConfigureFilesystem::changeEvent(QEvent* event) {
     if (event->type() == QEvent::LanguageChange) {
@@ -73,7 +91,18 @@ void ConfigureFilesystem::SetConfiguration() {
 
     ui->cache_game_list->setChecked(UISettings::values.cache_game_list.GetValue());
 
+    save_sync_enabled->setChecked(Settings::values.save_sync_enabled.GetValue());
+    save_sync_backend->setCurrentIndex(std::max(
+        0, save_sync_backend->findData(
+               QString::fromStdString(Settings::values.save_sync_backend.GetValue()))));
+    save_sync_folder->setText(QString::fromStdString(Settings::values.save_sync_folder.GetValue()));
+    google_client_id->setText(
+        QString::fromStdString(Settings::values.save_sync_google_client_id.GetValue()));
+    google_client_secret->setText(
+        QString::fromStdString(Settings::values.save_sync_google_client_secret.GetValue()));
+
     UpdateEnabledControls();
+    UpdateSaveSyncControls();
 }
 
 void ConfigureFilesystem::ApplyConfiguration() {
@@ -94,6 +123,172 @@ void ConfigureFilesystem::ApplyConfiguration() {
     Settings::values.dump_nso = ui->dump_nso->isChecked();
 
     UISettings::values.cache_game_list = ui->cache_game_list->isChecked();
+
+    Settings::values.save_sync_enabled = save_sync_enabled->isChecked();
+    Settings::values.save_sync_backend = save_sync_backend->currentData().toString().toStdString();
+    Settings::values.save_sync_folder = save_sync_folder->text().toStdString();
+    Settings::values.save_sync_google_client_id = google_client_id->text().trimmed().toStdString();
+    Settings::values.save_sync_google_client_secret =
+        google_client_secret->text().trimmed().toStdString();
+}
+
+void ConfigureFilesystem::BuildSaveSync() {
+    save_sync_group = new QGroupBox(tr("Save Sync"), this);
+    auto* grid = new QGridLayout(save_sync_group);
+
+    save_sync_enabled = new QCheckBox(tr("Sync game saves between devices"), save_sync_group);
+    save_sync_enabled->setObjectName(QStringLiteral("save_sync_enabled"));
+    grid->addWidget(save_sync_enabled, 0, 0, 1, 3);
+
+    grid->addWidget(new QLabel(tr("Store saves in"), save_sync_group), 1, 0);
+    save_sync_backend = new QComboBox(save_sync_group);
+    save_sync_backend->setObjectName(QStringLiteral("save_sync_backend"));
+    save_sync_backend->addItem(tr("Google Drive"), QStringLiteral("google_drive"));
+    save_sync_backend->addItem(tr("A synced folder"), QStringLiteral("folder"));
+    grid->addWidget(save_sync_backend, 1, 1, 1, 2);
+
+    save_sync_folder_label = new QLabel(tr("Folder"), save_sync_group);
+    grid->addWidget(save_sync_folder_label, 2, 0);
+    save_sync_folder = new QLineEdit(save_sync_group);
+    save_sync_folder->setObjectName(QStringLiteral("save_sync_folder"));
+    save_sync_folder->setPlaceholderText(
+        tr("A folder Google Drive, iCloud Drive, OneDrive or Dropbox keeps in sync"));
+    grid->addWidget(save_sync_folder, 2, 1);
+    save_sync_folder_button = new QToolButton(save_sync_group);
+    save_sync_folder_button->setText(QStringLiteral("..."));
+    grid->addWidget(save_sync_folder_button, 2, 2);
+
+    google_client_id_label = new QLabel(tr("OAuth client ID"), save_sync_group);
+    grid->addWidget(google_client_id_label, 3, 0);
+    google_client_id = new QLineEdit(save_sync_group);
+    google_client_id->setObjectName(QStringLiteral("save_sync_google_client_id"));
+    google_client_id->setPlaceholderText(QStringLiteral("…apps.googleusercontent.com"));
+    grid->addWidget(google_client_id, 3, 1, 1, 2);
+
+    google_client_secret_label = new QLabel(tr("OAuth client secret"), save_sync_group);
+    grid->addWidget(google_client_secret_label, 4, 0);
+    google_client_secret = new QLineEdit(save_sync_group);
+    google_client_secret->setObjectName(QStringLiteral("save_sync_google_client_secret"));
+    google_client_secret->setEchoMode(QLineEdit::Password);
+    grid->addWidget(google_client_secret, 4, 1, 1, 2);
+
+    google_status = new QLabel(save_sync_group);
+    grid->addWidget(google_status, 5, 0, 1, 2);
+    google_sign_in = new QPushButton(save_sync_group);
+    grid->addWidget(google_sign_in, 5, 2);
+
+    save_sync_help = new QLabel(save_sync_group);
+    save_sync_help->setWordWrap(true);
+    save_sync_help->setText(
+        tr("Before a game starts, Lichii takes the newer synced save; when it stops, Lichii "
+           "sends this device's save. If a save changed on two devices, the newest is kept and "
+           "the other is backed up in the save_sync_backups folder. Saves follow the profile "
+           "you play with on each device."));
+    grid->addWidget(save_sync_help, 6, 0, 1, 3);
+    grid->setColumnStretch(1, 1);
+
+    ui->verticalLayout_3->addWidget(save_sync_group);
+
+    connect(save_sync_enabled, &QCheckBox::toggled, this,
+            &ConfigureFilesystem::UpdateSaveSyncControls);
+    connect(save_sync_backend, &QComboBox::currentIndexChanged, this,
+            &ConfigureFilesystem::UpdateSaveSyncControls);
+    connect(save_sync_folder_button, &QToolButton::clicked, this, [this] {
+        const auto folder = QFileDialog::getExistingDirectory(
+            this, tr("Select Save Sync Folder..."), save_sync_folder->text());
+        if (!folder.isEmpty()) {
+            save_sync_folder->setText(folder);
+        }
+    });
+    connect(google_sign_in, &QPushButton::clicked, this,
+            &ConfigureFilesystem::OnGoogleSignInClicked);
+    connect(&google_watcher, &QFutureWatcher<SaveSync::StoreResult>::finished, this, [this] {
+        const auto result = google_watcher.result();
+        google_sign_in_stop.reset();
+        if (!result.ok) {
+            QMessageBox::warning(this, tr("Google Drive"), QString::fromStdString(result.error));
+        }
+        UpdateSaveSyncControls();
+    });
+}
+
+void ConfigureFilesystem::UpdateSaveSyncControls() {
+    const bool enabled = save_sync_enabled->isChecked();
+    const bool google = save_sync_backend->currentData().toString() ==
+                        QStringLiteral("google_drive");
+    const bool busy = google_watcher.isRunning();
+
+    save_sync_backend->setEnabled(enabled);
+    for (QWidget* widget : {static_cast<QWidget*>(save_sync_folder_label),
+                            static_cast<QWidget*>(save_sync_folder),
+                            static_cast<QWidget*>(save_sync_folder_button)}) {
+        widget->setVisible(!google);
+        widget->setEnabled(enabled);
+    }
+    for (QWidget* widget : {static_cast<QWidget*>(google_client_id_label),
+                            static_cast<QWidget*>(google_client_id),
+                            static_cast<QWidget*>(google_client_secret_label),
+                            static_cast<QWidget*>(google_client_secret),
+                            static_cast<QWidget*>(google_status),
+                            static_cast<QWidget*>(google_sign_in)}) {
+        widget->setVisible(google);
+        widget->setEnabled(enabled && !busy);
+    }
+    if (busy && google_sign_in_stop) {
+        google_status->setText(tr("Waiting for Google in your browser..."));
+        google_sign_in->setText(tr("Cancel"));
+        google_sign_in->setEnabled(true);
+    } else if (busy) {
+        google_status->setText(tr("Signing out..."));
+    } else if (SaveSync::GoogleDrive::IsSignedIn()) {
+        google_status->setText(tr("Signed in to Google Drive."));
+        google_sign_in->setText(tr("Sign out"));
+    } else {
+        google_status->setText(tr("Not signed in."));
+        google_sign_in->setText(tr("Sign in with Google"));
+    }
+}
+
+void ConfigureFilesystem::OnGoogleSignInClicked() {
+    if (google_watcher.isRunning()) {
+        if (google_sign_in_stop) {
+            google_sign_in_stop->request_stop();
+        }
+        return;
+    }
+    if (SaveSync::GoogleDrive::IsSignedIn()) {
+        google_watcher.setFuture(QtConcurrent::run([] {
+            SaveSync::GoogleDrive::SignOut();
+            return SaveSync::StoreResult{};
+        }));
+        UpdateSaveSyncControls();
+        return;
+    }
+    const auto client_id = google_client_id->text().trimmed().toStdString();
+    const auto client_secret = google_client_secret->text().trimmed().toStdString();
+    if (client_id.empty() || client_secret.empty()) {
+        QMessageBox::information(
+            this, tr("Google Drive"),
+            tr("Enter the OAuth client ID and secret of a \"Desktop app\" client from your "
+               "Google Cloud project first. The project needs the Google Drive API turned on."));
+        return;
+    }
+    google_sign_in_stop.emplace();
+    const auto open_url = [](const std::string& url) {
+        // Called on the sign-in thread; the browser is opened from the UI thread.
+        QMetaObject::invokeMethod(
+            QCoreApplication::instance(),
+            [url = QString::fromStdString(url)] {
+                QDesktopServices::openUrl(QUrl::fromEncoded(url.toUtf8()));
+            },
+            Qt::QueuedConnection);
+    };
+    google_watcher.setFuture(
+        QtConcurrent::run([client_id, client_secret, open_url,
+                           stop = google_sign_in_stop->get_token()] {
+            return SaveSync::GoogleDrive::SignIn(client_id, client_secret, open_url, stop);
+        }));
+    UpdateSaveSyncControls();
 }
 
 void ConfigureFilesystem::SetDirectory(DirectoryTarget target, QLineEdit* edit) {

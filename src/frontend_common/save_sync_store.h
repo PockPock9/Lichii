@@ -1,0 +1,105 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#pragma once
+
+#include <filesystem>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <stop_token>
+#include <string>
+
+#include "common/common_types.h"
+
+namespace SaveSync {
+
+/// What the store knows about one game's synced save, without its contents.
+struct RemoteMeta {
+    /// Content hash of the save, as written by SaveSync::HashSnapshot.
+    std::string hash;
+    /// Newest modification time of the save's files on the device that uploaded it, in
+    /// milliseconds since the Unix epoch. Compared when both sides changed: newest wins.
+    s64 modified_ms{};
+    /// Name of the device that uploaded it, for the log and the UI.
+    std::string device;
+};
+
+/// The outcome of a store call. ok == false carries a message fit for the log and the UI.
+struct StoreResult {
+    bool ok{true};
+    std::string error;
+
+    static StoreResult Fail(std::string message) {
+        return {false, std::move(message)};
+    }
+};
+
+/// Where synced saves live. One blob per game, named by its program id. Calls block and may be
+/// slow (network); run them off the UI thread.
+class Store {
+public:
+    virtual ~Store() = default;
+
+    /// Sets meta to nullopt when this game has no synced save yet.
+    virtual StoreResult GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) = 0;
+    virtual StoreResult Download(u64 title_id, std::string& blob) = 0;
+    virtual StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) = 0;
+};
+
+/// Stores saves as files in a folder that a sync app keeps the same across devices.
+class FolderStore final : public Store {
+public:
+    explicit FolderStore(std::filesystem::path root);
+
+    StoreResult GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) override;
+    StoreResult Download(u64 title_id, std::string& blob) override;
+    StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) override;
+
+private:
+    std::filesystem::path root;
+};
+
+/// Stores saves in the Google Drive app data folder of the signed-in account: a hidden folder
+/// only this OAuth client can see, so the drive.appdata scope grants no access to other files.
+class GoogleDriveStore final : public Store {
+public:
+    GoogleDriveStore(std::string client_id, std::string client_secret);
+
+    StoreResult GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) override;
+    StoreResult Download(u64 title_id, std::string& blob) override;
+    StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) override;
+
+private:
+    StoreResult EnsureAccessToken();
+    StoreResult FindFile(u64 title_id, std::optional<std::string>& file_id,
+                         std::optional<RemoteMeta>* meta);
+
+    std::string client_id;
+    std::string client_secret;
+    std::mutex token_mutex;
+    std::string access_token;
+    s64 access_expires_ms{};
+};
+
+namespace GoogleDrive {
+
+/// True when a refresh token from an earlier sign-in is stored on this device.
+bool IsSignedIn();
+
+/// Signs in through the browser (loopback redirect with PKCE) and stores the refresh token.
+/// open_url opens the consent page; stop cancels the wait for the browser's answer.
+StoreResult SignIn(const std::string& client_id, const std::string& client_secret,
+                   const std::function<void(const std::string&)>& open_url,
+                   std::stop_token stop);
+
+/// Revokes the stored refresh token with Google (best effort) and forgets it.
+void SignOut();
+
+} // namespace GoogleDrive
+
+/// The store the settings ask for, or nullptr with error set when sync can't run.
+std::unique_ptr<Store> MakeConfiguredStore(std::string& error);
+
+} // namespace SaveSync

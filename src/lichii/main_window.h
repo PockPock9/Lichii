@@ -571,10 +571,22 @@ private:
                       QMessageBox::StandardButtons(QMessageBox::Yes | QMessageBox::No),
                   QMessageBox::StandardButton defaultButton = QMessageBox::NoButton);
 
+    /// Save sync: takes the newer synced save before the game loads (blocking, with progress).
+    void SyncSaveBeforeBoot(u64 title_id);
+    /// Save sync: sends the save of the game that just stopped, in the background.
+    void SyncSaveAfterStop();
+    /// Waits for a background save upload, so closing Lichii or starting a game can't cut it off.
+    void WaitForSaveSync();
+
     std::unique_ptr<Ui::MainWindow> ui;
 
     std::unique_ptr<DiscordRPC::DiscordInterface> discord_rpc;
     std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
+
+    // The game and profile whose save is synced when the running game stops; 0 when none.
+    u64 save_sync_title_id{};
+    Common::UUID save_sync_user{};
+    QFutureWatcher<void> save_sync_watcher;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
 
 #ifdef ENABLE_UPDATE_CHECKER

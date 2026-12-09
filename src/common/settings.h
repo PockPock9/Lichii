@@ -1043,6 +1043,25 @@ struct Values {
                                              Category::DataStorage};
     std::vector<std::string> external_content_dirs;
 
+    // Save sync: copies each game's save to shared storage when it stops and takes the newer
+    // copy before it starts, so the same saves follow the player between devices.
+    Setting<bool> save_sync_enabled{linkage, false, "save_sync_enabled", Category::DataStorage};
+    // "google_drive" or "folder".
+    Setting<std::string> save_sync_backend{linkage, "google_drive", "save_sync_backend",
+                                           Category::DataStorage};
+    // For the folder backend: a folder a sync app (Google Drive, iCloud Drive, OneDrive,
+    // Dropbox, Syncthing...) keeps the same on every device.
+    Setting<std::string> save_sync_folder{linkage, std::string(), "save_sync_folder",
+                                          Category::DataStorage};
+    // OAuth client of type "Desktop app" from the player's own Google Cloud project. Google
+    // treats a desktop client's secret as public; it is still required by the token endpoint.
+    Setting<std::string> save_sync_google_client_id{linkage, std::string(),
+                                                    "save_sync_google_client_id",
+                                                    Category::DataStorage};
+    Setting<std::string> save_sync_google_client_secret{linkage, std::string(),
+                                                        "save_sync_google_client_secret",
+                                                        Category::DataStorage};
+
     // Debugging
     bool record_frame_times;
     Setting<bool> use_gdbstub{linkage, false, "use_gdbstub", Category::Debugging};
