@@ -134,6 +134,10 @@ jobs:
       actions: write
     env:
       LICHII_USE_PENDING_RELEASE_NOTES: ${{ inputs.publish_release && inputs.include_whats_new && 'ON' || 'OFF' }}
+      # Save sync's built-in Google OAuth client (src/frontend_common/CMakeLists.txt). Unset
+      # secrets build without one, and players enter their own client in Settings.
+      LICHII_GOOGLE_CLIENT_ID: ${{ secrets.LICHII_GOOGLE_CLIENT_ID }}
+      LICHII_GOOGLE_CLIENT_SECRET: ${{ secrets.LICHII_GOOGLE_CLIENT_SECRET }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_MAXSIZE: 3000M
       CCACHE_COMPILERCHECK: content

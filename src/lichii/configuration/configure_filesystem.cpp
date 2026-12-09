@@ -225,12 +225,20 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
         widget->setVisible(!google);
         widget->setEnabled(enabled);
     }
+    // A build with its own Google client needs nothing but the sign-in; the client fields only
+    // show without one, or when a client was already entered (it overrides the built-in).
+    const bool show_client = !SaveSync::GoogleDrive::HasBuiltInClient() ||
+                             !google_client_id->text().trimmed().isEmpty() ||
+                             !google_client_secret->text().trimmed().isEmpty();
     for (QWidget* widget : {static_cast<QWidget*>(google_client_id_label),
                             static_cast<QWidget*>(google_client_id),
                             static_cast<QWidget*>(google_client_secret_label),
-                            static_cast<QWidget*>(google_client_secret),
-                            static_cast<QWidget*>(google_status),
-                            static_cast<QWidget*>(google_sign_in)}) {
+                            static_cast<QWidget*>(google_client_secret)}) {
+        widget->setVisible(google && show_client);
+        widget->setEnabled(enabled && !busy);
+    }
+    for (QWidget* widget :
+         {static_cast<QWidget*>(google_status), static_cast<QWidget*>(google_sign_in)}) {
         widget->setVisible(google);
         widget->setEnabled(enabled && !busy);
     }
@@ -264,8 +272,14 @@ void ConfigureFilesystem::OnGoogleSignInClicked() {
         UpdateSaveSyncControls();
         return;
     }
-    const auto client_id = google_client_id->text().trimmed().toStdString();
-    const auto client_secret = google_client_secret->text().trimmed().toStdString();
+    // An entered client overrides the built-in one, as at sync time.
+    auto client_id = google_client_id->text().trimmed().toStdString();
+    auto client_secret = google_client_secret->text().trimmed().toStdString();
+    if ((client_id.empty() || client_secret.empty()) &&
+        SaveSync::GoogleDrive::HasBuiltInClient()) {
+        client_id = SaveSync::GoogleDrive::BuiltInClientId();
+        client_secret = SaveSync::GoogleDrive::BuiltInClientSecret();
+    }
     if (client_id.empty() || client_secret.empty()) {
         QMessageBox::information(
             this, tr("Google Drive"),

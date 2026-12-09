@@ -36,3 +36,23 @@ create_target_directory_groups(frontend_common)
 target_link_libraries(frontend_common
     PUBLIC core SimpleIni::SimpleIni frozen::frozen-headers
     PRIVATE common Boost::headers)
+
+# Save sync's built-in Google OAuth client ("Desktop app" type), so players only click Sign in.
+# Never commit it: pass it at configure time, from the client JSON the Google Cloud console
+# downloads (LICHII_GOOGLE_CLIENT_FILE) or from the LICHII_GOOGLE_CLIENT_ID/_SECRET environment
+# variables (CI secrets). Without one, players enter their own client in Settings.
+set(LICHII_GOOGLE_CLIENT_FILE "" CACHE FILEPATH "Google OAuth client JSON for save sync")
+set(LICHII_GOOGLE_CLIENT_ID "$ENV{LICHII_GOOGLE_CLIENT_ID}")
+set(LICHII_GOOGLE_CLIENT_SECRET "$ENV{LICHII_GOOGLE_CLIENT_SECRET}")
+if (LICHII_GOOGLE_CLIENT_FILE)
+    file(READ "${LICHII_GOOGLE_CLIENT_FILE}" google_client_json)
+    string(JSON LICHII_GOOGLE_CLIENT_ID GET "${google_client_json}" installed client_id)
+    string(JSON LICHII_GOOGLE_CLIENT_SECRET GET "${google_client_json}" installed client_secret)
+endif()
+if (LICHII_GOOGLE_CLIENT_ID AND LICHII_GOOGLE_CLIENT_SECRET)
+    message(STATUS "Save sync: built-in Google client set")
+else()
+    message(STATUS "Save sync: no built-in Google client; players enter their own")
+endif()
+configure_file(save_sync_client.h.in "${CMAKE_CURRENT_BINARY_DIR}/save_sync_client.h" @ONLY)
+target_include_directories(frontend_common PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")

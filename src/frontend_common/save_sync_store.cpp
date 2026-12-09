@@ -21,6 +21,7 @@
 #include "common/net/ca_store.h"
 #include "common/settings.h"
 #include "frontend_common/save_sync_store.h"
+#include "save_sync_client.h"
 
 namespace SaveSync {
 
@@ -432,6 +433,35 @@ StoreResult GoogleDriveStore::Upload(u64 title_id, const RemoteMeta& meta,
 
 namespace GoogleDrive {
 
+namespace {
+bool HasCustomClient() {
+    return !Settings::values.save_sync_google_client_id.GetValue().empty() &&
+           !Settings::values.save_sync_google_client_secret.GetValue().empty();
+}
+} // namespace
+
+bool HasBuiltInClient() {
+    return *BuiltIn::GoogleClientId != ' ' && *BuiltIn::GoogleClientSecret != ' ';
+}
+
+std::string BuiltInClientId() {
+    return BuiltIn::GoogleClientId;
+}
+
+std::string BuiltInClientSecret() {
+    return BuiltIn::GoogleClientSecret;
+}
+
+std::string ClientId() {
+    return HasCustomClient() ? Settings::values.save_sync_google_client_id.GetValue()
+                             : std::string{BuiltIn::GoogleClientId};
+}
+
+std::string ClientSecret() {
+    return HasCustomClient() ? Settings::values.save_sync_google_client_secret.GetValue()
+                             : std::string{BuiltIn::GoogleClientSecret};
+}
+
 bool IsSignedIn() {
     return !LoadRefreshToken().empty();
 }
@@ -440,7 +470,8 @@ StoreResult SignIn(const std::string& client_id, const std::string& client_secre
                    const std::function<void(const std::string&)>& open_url,
                    std::stop_token stop) {
     if (client_id.empty() || client_secret.empty()) {
-        return StoreResult::Fail("Enter the Google OAuth client ID and secret first.");
+        return StoreResult::Fail("This build has no Google client: enter the OAuth client ID "
+                                 "and secret first.");
     }
     static std::atomic_bool running{false};
     if (running.exchange(true)) {
@@ -579,8 +610,8 @@ std::unique_ptr<Store> MakeConfiguredStore(std::string& error) {
         return std::make_unique<FolderStore>(FS::ToU8String(folder));
     }
     if (backend == "google_drive") {
-        const auto& id = Settings::values.save_sync_google_client_id.GetValue();
-        const auto& secret = Settings::values.save_sync_google_client_secret.GetValue();
+        const auto id = GoogleDrive::ClientId();
+        const auto secret = GoogleDrive::ClientSecret();
         if (id.empty() || secret.empty()) {
             error = "Enter the Google OAuth client in Settings > Filesystem > Save Sync.";
             return nullptr;

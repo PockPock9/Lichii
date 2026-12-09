@@ -70,3 +70,7 @@ externals/generated
 
 # Python bytecode
 __pycache__/
+
+# Google OAuth client downloads (save sync): passed to CMake, never committed
+client_secret*.json
+google_oauth_client*.json

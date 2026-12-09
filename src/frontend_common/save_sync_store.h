@@ -85,6 +85,15 @@ private:
 
 namespace GoogleDrive {
 
+/// True when this build carries its own Google OAuth client, so players only sign in.
+bool HasBuiltInClient();
+std::string BuiltInClientId();
+std::string BuiltInClientSecret();
+
+/// The client to use: the one entered in Settings when both fields are set, else the built-in.
+std::string ClientId();
+std::string ClientSecret();
+
 /// True when a refresh token from an earlier sign-in is stored on this device.
 bool IsSignedIn();
 
