@@ -70,6 +70,11 @@ void ConfigureFilesystem::changeEvent(QEvent* event) {
     QWidget::changeEvent(event);
 }
 
+void ConfigureFilesystem::showEvent(QShowEvent* event) {
+    UpdateSaveSyncControls();
+    QWidget::showEvent(event);
+}
+
 void ConfigureFilesystem::SetConfiguration() {
     ui->nand_directory_edit->setText(
         QString::fromStdString(Common::FS::GetEdenPathString(Common::FS::EdenPath::NANDDir)));

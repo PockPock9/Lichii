@@ -36,6 +36,9 @@ public:
 
 private:
     void changeEvent(QEvent* event) override;
+    // The sign-in can finish while the page is hidden, or in another Lichii window: refresh
+    // the save sync status whenever the page shows.
+    void showEvent(QShowEvent* event) override;
 
     void RetranslateUI();
     void SetConfiguration();
