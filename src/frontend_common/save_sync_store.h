@@ -10,6 +10,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <vector>
 
 #include "common/common_types.h"
 
@@ -46,6 +47,8 @@ public:
     virtual StoreResult GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) = 0;
     virtual StoreResult Download(u64 title_id, std::string& blob) = 0;
     virtual StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) = 0;
+    /// Every game that has a synced save.
+    virtual StoreResult List(std::vector<u64>& title_ids) = 0;
 };
 
 /// Stores saves as files in a folder that a sync app keeps the same across devices.
@@ -56,6 +59,7 @@ public:
     StoreResult GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) override;
     StoreResult Download(u64 title_id, std::string& blob) override;
     StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) override;
+    StoreResult List(std::vector<u64>& title_ids) override;
 
 private:
     std::filesystem::path root;
@@ -70,6 +74,7 @@ public:
     StoreResult GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) override;
     StoreResult Download(u64 title_id, std::string& blob) override;
     StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) override;
+    StoreResult List(std::vector<u64>& title_ids) override;
 
 private:
     StoreResult EnsureAccessToken();

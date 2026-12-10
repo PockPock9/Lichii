@@ -913,6 +913,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         startup_whats_new_pending = true;
         QTimer::singleShot(0, this, &MainWindow::MaybeShowStartupWhatsNew);
     }
+
+    QTimer::singleShot(0, this, &MainWindow::StartSaveSyncAll);
 }
 
 MainWindow::~MainWindow() {
@@ -5204,6 +5206,7 @@ void MainWindow::OnConfigure() {
     };
 
     const auto result = configure_dialog.exec();
+    QTimer::singleShot(0, this, &MainWindow::StartSaveSyncAll);
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied &&
         !UISettings::values.reset_to_defaults) {
         // Runs if the user hit Cancel or closed the window, and did not ever press the Apply button
@@ -7753,6 +7756,8 @@ bool MainWindow::ConfirmClose() {
 
 void MainWindow::SyncSaveBeforeBoot(u64 title_id) {
     save_sync_title_id = 0;
+    // From here the game owns its save: a sync of every game must leave it alone.
+    SaveSync::SetRunningTitle(title_id);
     if (!Settings::values.save_sync_enabled.GetValue() || title_id == 0) {
         return;
     }
@@ -7796,9 +7801,8 @@ void MainWindow::SyncSaveBeforeBoot(u64 title_id) {
 
     if (result.outcome == SaveSync::Outcome::Failed) {
         LOG_WARNING(Frontend, "Save sync before {:016X} failed: {}", title_id, result.message);
-        statusBar()->showMessage(tr("Save sync failed; playing with this device's save: %1")
-                                     .arg(QString::fromStdString(result.message)),
-                                 30000);
+        ShowSaveSyncProblem(tr("Save sync failed, so this game uses this device's save.\n\n%1")
+                                .arg(QString::fromStdString(result.message)));
     } else if (result.outcome == SaveSync::Outcome::Downloaded ||
                result.outcome == SaveSync::Outcome::Skipped || result.conflict) {
         statusBar()->showMessage(QString::fromStdString(result.message), 30000);
@@ -7806,6 +7810,7 @@ void MainWindow::SyncSaveBeforeBoot(u64 title_id) {
 }
 
 void MainWindow::SyncSaveAfterStop() {
+    SaveSync::SetRunningTitle(0);
     const auto title_id = std::exchange(save_sync_title_id, 0);
     if (title_id == 0 || !Settings::values.save_sync_enabled.GetValue()) {
         return;
@@ -7831,15 +7836,61 @@ void MainWindow::SyncSaveAfterStop() {
         const auto result = reporter->result();
         reporter->deleteLater();
         if (result.outcome == SaveSync::Outcome::Failed) {
-            statusBar()->showMessage(tr("Save sync failed: %1")
-                                         .arg(QString::fromStdString(result.message)),
-                                     30000);
+            ShowSaveSyncProblem(tr("This game's save could not be synced.\n\n%1")
+                                    .arg(QString::fromStdString(result.message)));
         } else if (result.conflict || result.outcome == SaveSync::Outcome::Uploaded) {
             statusBar()->showMessage(QString::fromStdString(result.message), 15000);
         }
     });
     reporter->setFuture(future);
     save_sync_watcher.setFuture(QFuture<void>{future});
+}
+
+void MainWindow::StartSaveSyncAll() {
+    if (!Settings::values.save_sync_enabled.GetValue() || emulation_running || boot_in_progress ||
+        close_pending || save_sync_watcher.isRunning()) {
+        return;
+    }
+    // No game runs now (a boot that failed to load never reached OnEmulationStopped).
+    SaveSync::SetRunningTitle(0);
+    const auto user = QtCommon::system->GetProfileManager().GetUser(
+        static_cast<std::size_t>(Settings::values.current_user.GetValue()));
+    if (!user) {
+        return;
+    }
+    std::string error;
+    std::shared_ptr<SaveSync::Store> store = SaveSync::MakeConfiguredStore(error);
+    if (!store) {
+        // Not set up yet (no folder, not signed in): Settings says what is missing.
+        LOG_INFO(Frontend, "Save sync of every game skipped: {}", error);
+        return;
+    }
+    auto future = QtConcurrent::run([store, user = *user] {
+        return SaveSync::SyncAll(*store, user);
+    });
+    auto* reporter = new QFutureWatcher<SaveSync::Summary>(this);
+    connect(reporter, &QFutureWatcher<SaveSync::Summary>::finished, this, [this, reporter] {
+        const auto summary = reporter->result();
+        reporter->deleteLater();
+        LOG_INFO(Frontend, "Save sync of every game: {}", SaveSync::DescribeSummary(summary));
+        if (summary.store_failed || summary.failed > 0) {
+            ShowSaveSyncProblem(QString::fromStdString(SaveSync::DescribeSummary(summary)));
+        }
+    });
+    reporter->setFuture(future);
+    save_sync_watcher.setFuture(QFuture<void>{future});
+}
+
+void MainWindow::ShowSaveSyncProblem(const QString& message) {
+    // Non-modal, so it never blocks a game; one at a time, the newest replacing the last.
+    static QPointer<QMessageBox> box;
+    if (box) {
+        box->close();
+    }
+    box = new QMessageBox(QMessageBox::Warning, tr("Save Sync"), message, QMessageBox::Ok, this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setWindowModality(Qt::NonModal);
+    box->show();
 }
 
 void MainWindow::WaitForSaveSync() {

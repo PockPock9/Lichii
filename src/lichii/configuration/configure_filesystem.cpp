@@ -7,6 +7,8 @@
 #include <filesystem>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDateTime>
+#include <QLocale>
 #include <QCoreApplication>
 #include <QDesktopServices>
 #include <QFileDialog>
@@ -22,7 +24,10 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/settings.h"
+#include "core/core.h"
+#include "core/hle/service/acc/profile_manager.h"
 #include "qt_common/config/uisettings.h"
+#include "qt_common/qt_common.h"
 #include "qt_common/qt_compat.h"
 #include "qt_common/util/game.h"
 #include "ui_configure_filesystem.h"
@@ -129,6 +134,10 @@ void ConfigureFilesystem::ApplyConfiguration() {
 
     UISettings::values.cache_game_list = ui->cache_game_list->isChecked();
 
+    ApplySaveSyncSettings();
+}
+
+void ConfigureFilesystem::ApplySaveSyncSettings() {
     Settings::values.save_sync_enabled = save_sync_enabled->isChecked();
     Settings::values.save_sync_backend = save_sync_backend->currentData().toString().toStdString();
     Settings::values.save_sync_folder = save_sync_folder->text().toStdString();
@@ -182,14 +191,22 @@ void ConfigureFilesystem::BuildSaveSync() {
     google_sign_in = new QPushButton(save_sync_group);
     grid->addWidget(google_sign_in, 5, 2);
 
+    save_sync_last = new QLabel(save_sync_group);
+    save_sync_last->setWordWrap(true);
+    save_sync_last->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    grid->addWidget(save_sync_last, 6, 0, 1, 2);
+    save_sync_now = new QPushButton(tr("Sync now"), save_sync_group);
+    grid->addWidget(save_sync_now, 6, 2);
+
     save_sync_help = new QLabel(save_sync_group);
     save_sync_help->setWordWrap(true);
     save_sync_help->setText(
-        tr("Before a game starts, Lichii takes the newer synced save; when it stops, Lichii "
-           "sends this device's save. If a save changed on two devices, the newest is kept and "
+        tr("Lichii syncs every game's save when it opens and when Settings closes. Before a "
+           "game starts it takes the newer synced save; when it stops it sends this device's "
+           "save. A running game's save is never changed. If a save changed on two devices, the newest is kept and "
            "the other is backed up in the save_sync_backups folder. Saves follow the profile "
            "you play with on each device."));
-    grid->addWidget(save_sync_help, 6, 0, 1, 3);
+    grid->addWidget(save_sync_help, 7, 0, 1, 3);
     grid->setColumnStretch(1, 1);
 
     ui->verticalLayout_3->addWidget(save_sync_group);
@@ -207,6 +224,11 @@ void ConfigureFilesystem::BuildSaveSync() {
     });
     connect(google_sign_in, &QPushButton::clicked, this,
             &ConfigureFilesystem::OnGoogleSignInClicked);
+    connect(save_sync_now, &QPushButton::clicked, this, &ConfigureFilesystem::OnSyncNowClicked);
+    connect(&sync_now_watcher, &QFutureWatcher<SaveSync::Summary>::finished, this, [this] {
+        UpdateLastSyncText();
+        UpdateSaveSyncControls();
+    });
     connect(&google_watcher, &QFutureWatcher<SaveSync::StoreResult>::finished, this, [this] {
         const auto result = google_watcher.result();
         google_sign_in_stop.reset();
@@ -215,6 +237,46 @@ void ConfigureFilesystem::BuildSaveSync() {
         }
         UpdateSaveSyncControls();
     });
+}
+
+void ConfigureFilesystem::UpdateLastSyncText() {
+    if (sync_now_watcher.isRunning()) {
+        save_sync_last->setText(tr("Syncing every game's save..."));
+        return;
+    }
+    const auto status = SaveSync::LastStatus();
+    if (!status) {
+        save_sync_last->setText(tr("Last sync: not yet this session."));
+        return;
+    }
+    const auto when = QDateTime::fromMSecsSinceEpoch(status->time_ms).toString(
+        QLocale().timeFormat(QLocale::ShortFormat));
+    save_sync_last->setText(tr("Last sync (%1): %2")
+                                .arg(when, QString::fromStdString(status->text)));
+    save_sync_last->setStyleSheet(status->failed ? QStringLiteral("color: #d9534f;")
+                                                 : QString{});
+}
+
+void ConfigureFilesystem::OnSyncNowClicked() {
+    if (sync_now_watcher.isRunning()) {
+        return;
+    }
+    // Sync with the save sync choices on screen, even before OK; other settings wait for OK.
+    ApplySaveSyncSettings();
+    const auto user = QtCommon::system->GetProfileManager().GetUser(
+        static_cast<std::size_t>(Settings::values.current_user.GetValue()));
+    std::string error;
+    std::shared_ptr<SaveSync::Store> store = SaveSync::MakeConfiguredStore(error);
+    if (!user || !store) {
+        QMessageBox::information(this, tr("Save Sync"),
+                                 user ? QString::fromStdString(error)
+                                      : tr("Create a profile before syncing saves."));
+        return;
+    }
+    sync_now_watcher.setFuture(QtConcurrent::run(
+        [store, user = *user] { return SaveSync::SyncAll(*store, user); }));
+    UpdateLastSyncText();
+    UpdateSaveSyncControls();
 }
 
 void ConfigureFilesystem::UpdateSaveSyncControls() {
@@ -247,6 +309,8 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
         widget->setVisible(google);
         widget->setEnabled(enabled && !busy);
     }
+    save_sync_now->setEnabled(enabled && !busy && !sync_now_watcher.isRunning());
+    UpdateLastSyncText();
     if (busy && google_sign_in_stop) {
         google_status->setText(tr("Waiting for Google in your browser..."));
         google_sign_in->setText(tr("Cancel"));

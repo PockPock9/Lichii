@@ -7,6 +7,8 @@
 #include <cstring>
 #include <ctime>
 #include <fstream>
+#include <atomic>
+#include <cctype>
 #include <mutex>
 #include <vector>
 
@@ -41,6 +43,50 @@ constexpr std::size_t BackupsKept = 10;
 
 // One sync at a time: the boot-time sync of the next game must not race the upload of the last.
 std::mutex sync_mutex;
+
+std::atomic<u64> running_title{0};
+
+std::mutex status_mutex;
+std::optional<Status> last_status;
+
+void RecordStatus(std::string text, bool failed) {
+    std::scoped_lock lock{status_mutex};
+    last_status = Status{
+        .time_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::system_clock::now().time_since_epoch())
+                       .count(),
+        .text = std::move(text),
+        .failed = failed,
+    };
+}
+
+/// Adds the 16-hex-digit subfolder names of dir as program ids.
+void AddTitleFolders(std::vector<u64>& out, const fs::path& dir) {
+    std::error_code ec;
+    for (const auto& entry : fs::directory_iterator{dir, ec}) {
+        if (!entry.is_directory(ec)) {
+            continue;
+        }
+        const auto name = FS::PathToUTF8String(entry.path().filename());
+        if (name.size() != 16 ||
+            !std::ranges::all_of(name, [](char c) { return std::isxdigit(
+                                                        static_cast<unsigned char>(c)) != 0; })) {
+            continue;
+        }
+        // Only folders with files count: Lichii can leave empty ones behind.
+        bool has_files = false;
+        for (auto it = fs::recursive_directory_iterator{entry.path(), ec};
+             !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
+            if (it->is_regular_file(ec)) {
+                has_files = true;
+                break;
+            }
+        }
+        if (has_files) {
+            out.push_back(std::stoull(name, nullptr, 16));
+        }
+    }
+}
 
 std::string TitleName(u64 title_id) {
     return fmt::format("{:016X}", title_id);
@@ -354,6 +400,120 @@ Result Fail(std::string message) {
 
 } // namespace
 
+std::vector<u64> LocalTitles(const Common::UUID& user) {
+    const auto user_save = FS::GetEdenPath(FS::EdenPath::SaveDir) / "user" / "save";
+    const auto id = user.AsU128();
+    std::vector<u64> titles;
+    // The layout GetFullPath uses today, and the newer one it prefers when present.
+    AddTitleFolders(titles, user_save / "0000000000000000" / fmt::format("{:016X}{:016X}", id[1], id[0]));
+    AddTitleFolders(titles, user_save / "0000000000000000" / std::string(32, '0'));
+    AddTitleFolders(titles, user_save / "account" / user.RawString());
+    AddTitleFolders(titles, user_save / "device");
+    std::ranges::sort(titles);
+    const auto [first, last] = std::ranges::unique(titles);
+    titles.erase(first, last);
+    return titles;
+}
+
+void SetRunningTitle(u64 title_id) {
+    running_title = title_id;
+}
+
+std::optional<Status> LastStatus() {
+    std::scoped_lock lock{status_mutex};
+    return last_status;
+}
+
+std::string DescribeSummary(const Summary& summary) {
+    if (summary.store_failed) {
+        return "Sync failed: " + summary.first_error;
+    }
+    std::vector<std::string> parts;
+    if (summary.uploaded > 0) {
+        parts.push_back(fmt::format("{} uploaded", summary.uploaded));
+    }
+    if (summary.downloaded > 0) {
+        parts.push_back(fmt::format("{} downloaded", summary.downloaded));
+    }
+    if (summary.up_to_date > 0) {
+        parts.push_back(fmt::format("{} up to date", summary.up_to_date));
+    }
+    if (summary.skipped > 0) {
+        parts.push_back(fmt::format("{} waiting for the sync app", summary.skipped));
+    }
+    if (summary.conflicts > 0) {
+        parts.push_back(fmt::format("{} changed on both devices (newest kept, other backed up)",
+                                    summary.conflicts));
+    }
+    if (summary.failed > 0) {
+        parts.push_back(fmt::format("{} failed: {}", summary.failed, summary.first_error));
+    }
+    if (parts.empty()) {
+        return "No saves to sync yet.";
+    }
+    std::string text = "Saves: " + parts.front();
+    for (std::size_t i = 1; i < parts.size(); ++i) {
+        text += ", " + parts[i];
+    }
+    return text + ".";
+}
+
+Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
+    Summary summary;
+    std::vector<u64> remote;
+    if (auto listed = store.List(remote); !listed.ok) {
+        summary.store_failed = true;
+        summary.first_error = listed.error;
+        LOG_WARNING(Frontend, "Save sync of every game failed: {}", listed.error);
+        RecordStatus(DescribeSummary(summary), true);
+        return summary;
+    }
+    auto titles = LocalTitles(user);
+    titles.insert(titles.end(), remote.begin(), remote.end());
+    std::ranges::sort(titles);
+    const auto [first, last] = std::ranges::unique(titles);
+    titles.erase(first, last);
+
+    LOG_INFO(Frontend, "Save sync: checking {} games", titles.size());
+    for (const u64 title_id : titles) {
+        if (stop.stop_requested()) {
+            break;
+        }
+        if (title_id == running_title.load()) {
+            continue;
+        }
+        const auto result = SyncTitle(store, title_id, user);
+        summary.conflicts += result.conflict ? 1 : 0;
+        switch (result.outcome) {
+        case Outcome::Uploaded:
+            ++summary.uploaded;
+            break;
+        case Outcome::Downloaded:
+            ++summary.downloaded;
+            break;
+        case Outcome::UpToDate:
+            ++summary.up_to_date;
+            break;
+        case Outcome::Skipped:
+            ++summary.skipped;
+            break;
+        case Outcome::Failed:
+            ++summary.failed;
+            if (summary.first_error.empty()) {
+                summary.first_error = result.message;
+            }
+            LOG_WARNING(Frontend, "Save sync of {:016X} failed: {}", title_id, result.message);
+            break;
+        case Outcome::NoSave:
+            break;
+        }
+    }
+    RecordStatus(DescribeSummary(summary), summary.failed > 0);
+    return summary;
+}
+
+Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user);
+
 std::string HashSnapshot(const Snapshot& snapshot) {
     if (snapshot.Empty()) {
         return {};
@@ -436,7 +596,7 @@ std::string DeviceName() {
     return "Unknown device";
 }
 
-Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user) {
+Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user) {
     std::scoped_lock lock{sync_mutex};
     const auto title = TitleName(title_id);
 
@@ -556,6 +716,15 @@ Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user) {
                                 "from {}. This device's save was backed up.",
                                 remote->device, remote->device),
                     true);
+}
+
+Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user) {
+    auto result = SyncTitleLocked(store, title_id, user);
+    if (result.outcome != Outcome::NoSave) {
+        RecordStatus(fmt::format("{:016X}: {}", title_id, result.message),
+                     result.outcome == Outcome::Failed);
+    }
+    return result;
 }
 
 } // namespace SaveSync

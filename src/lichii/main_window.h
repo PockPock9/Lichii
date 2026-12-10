@@ -577,6 +577,11 @@ private:
     void SyncSaveAfterStop();
     /// Waits for a background save upload, so closing Lichii or starting a game can't cut it off.
     void WaitForSaveSync();
+    /// Syncs every game's save in the background: at startup and after Settings closes, so
+    /// saves made before sync was on, and games not started yet, are synced too.
+    void StartSaveSyncAll();
+    /// The bottom status bar is hidden in this UI: save sync problems need a visible window.
+    void ShowSaveSyncProblem(const QString& message);
 
     std::unique_ptr<Ui::MainWindow> ui;
 

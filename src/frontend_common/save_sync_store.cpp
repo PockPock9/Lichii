@@ -39,6 +39,25 @@ std::string TitleName(u64 title_id) {
     return fmt::format("{:016X}", title_id);
 }
 
+/// The program id in a "<16 hex digits><suffix>" name, or nullopt for any other name.
+std::optional<u64> TitleFromName(std::string_view name, std::string_view suffix) {
+    if (name.size() != 16 + suffix.size() || !name.ends_with(suffix)) {
+        return std::nullopt;
+    }
+    u64 value{};
+    for (const char c : name.substr(0, 16)) {
+        const int digit = std::isdigit(static_cast<unsigned char>(c)) ? c - '0'
+                          : (c >= 'A' && c <= 'F')                    ? c - 'A' + 10
+                          : (c >= 'a' && c <= 'f')                    ? c - 'a' + 10
+                                                                      : -1;
+        if (digit < 0) {
+            return std::nullopt;
+        }
+        value = (value << 4) | static_cast<u64>(digit);
+    }
+    return value;
+}
+
 bool ReadWholeFile(const std::filesystem::path& path, std::string& out) {
     std::ifstream file{path, std::ios::binary};
     if (!file) {
@@ -154,6 +173,23 @@ StoreResult FolderStore::Upload(u64 title_id, const RemoteMeta& meta, const std:
     }
     if (!WriteFileAtomic(root / (TitleName(title_id) + ".json"), MetaToJson(meta).dump(2))) {
         return StoreResult::Fail("Could not write the save information to the sync folder.");
+    }
+    return {};
+}
+
+StoreResult FolderStore::List(std::vector<u64>& title_ids) {
+    title_ids.clear();
+    std::error_code ec;
+    if (!std::filesystem::is_directory(root.parent_path(), ec)) {
+        return StoreResult::Fail(
+            fmt::format("The save sync folder {} is not available.",
+                        FS::PathToUTF8String(root.parent_path())));
+    }
+    for (const auto& entry : std::filesystem::directory_iterator{root, ec}) {
+        if (const auto title =
+                TitleFromName(FS::PathToUTF8String(entry.path().filename()), ".json")) {
+            title_ids.push_back(*title);
+        }
     }
     return {};
 }
@@ -428,6 +464,41 @@ StoreResult GoogleDriveStore::Upload(u64 title_id, const RemoteMeta& meta,
     if (!result || (result->status != 200 && result->status != 201)) {
         return StoreResult::Fail(DescribeFailure(result, "upload the save"));
     }
+    return {};
+}
+
+StoreResult GoogleDriveStore::List(std::vector<u64>& title_ids) {
+    title_ids.clear();
+    if (auto token = EnsureAccessToken(); !token.ok) {
+        return token;
+    }
+    auto client = MakeClient(ApiHost, TimeoutSeconds);
+    const httplib::Headers headers{{"Authorization", "Bearer " + access_token}};
+    std::string page_token;
+    do {
+        auto path = fmt::format("/drive/v3/files?spaces=appDataFolder&pageSize=1000"
+                                "&fields=nextPageToken%2Cfiles(name)&q={}",
+                                PercentEncode("trashed = false"));
+        if (!page_token.empty()) {
+            path += "&pageToken=" + PercentEncode(page_token);
+        }
+        const auto result = client.Get(path, headers);
+        if (!result || result->status != 200) {
+            return StoreResult::Fail(DescribeFailure(result, "list synced saves"));
+        }
+        const auto json = nlohmann::json::parse(result->body, nullptr, false);
+        if (!json.is_object() || !json.contains("files") || !json["files"].is_array()) {
+            return StoreResult::Fail("Google Drive sent an unexpected file list.");
+        }
+        for (const auto& file : json["files"]) {
+            if (file.contains("name") && file["name"].is_string()) {
+                if (const auto title = TitleFromName(file["name"].get<std::string>(), ".lsave")) {
+                    title_ids.push_back(*title);
+                }
+            }
+        }
+        page_token = json.value("nextPageToken", std::string{});
+    } while (!page_token.empty());
     return {};
 }
 

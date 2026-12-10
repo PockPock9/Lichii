@@ -210,3 +210,47 @@ TEST_CASE("Save sync keeps the local save while a sync app is still copying",
     REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::Skipped);
     REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "mac-old");
 }
+
+TEST_CASE("Save sync of every game finds old saves and leaves the running game alone",
+          "[frontend_common]") {
+    Sandbox sandbox;
+    SaveSync::FolderStore store{sandbox.root / "cloud"};
+    const Device pc{sandbox.root / "pc"};
+    const Device mac{sandbox.root / "mac"};
+    const auto now = fs::file_time_type::clock::now();
+    constexpr u64 OtherTitle = 0x0100FFFF00000000;
+
+    // Two games already saved on the PC before sync was turned on; one has a device save.
+    WriteText(pc.AccountSave() / "save.dat", "pc-game-1", now - std::chrono::hours{2});
+    WriteText(sandbox.root / "pc" / "save" / "user" / "save" / "0000000000000000" /
+                  std::string(32, '0') / fmt::format("{:016X}", OtherTitle) / "device.dat",
+              "pc-game-2", now - std::chrono::hours{1});
+
+    pc.Activate();
+    auto summary = SaveSync::SyncAll(store, pc.user);
+    REQUIRE(summary.uploaded == 2);
+    REQUIRE(summary.failed == 0);
+    REQUIRE(SaveSync::LastStatus().has_value());
+
+    // The Mac has nothing: a sync of every game brings both, though neither was started there.
+    mac.Activate();
+    summary = SaveSync::SyncAll(store, mac.user);
+    REQUIRE(summary.downloaded == 2);
+    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1");
+
+    // A newer save on the PC for a game the Mac is playing: the Mac's save is not touched.
+    WriteText(pc.AccountSave() / "save.dat", "pc-game-1-v2", now - std::chrono::minutes{5});
+    pc.Activate();
+    REQUIRE(SaveSync::SyncAll(store, pc.user).uploaded == 1);
+    mac.Activate();
+    SaveSync::SetRunningTitle(TitleId);
+    SCOPE_EXIT {
+        SaveSync::SetRunningTitle(0);
+    };
+    summary = SaveSync::SyncAll(store, mac.user);
+    REQUIRE(summary.downloaded == 0);
+    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1");
+    SaveSync::SetRunningTitle(0);
+    REQUIRE(SaveSync::SyncAll(store, mac.user).downloaded == 1);
+    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1-v2");
+}
