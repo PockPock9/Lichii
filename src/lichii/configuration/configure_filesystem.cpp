@@ -14,6 +14,7 @@
 #include <QFileDialog>
 #include <QGridLayout>
 #include <QGroupBox>
+#include <QHBoxLayout>
 #include <QLabel>
 #include <QMessageBox>
 #include <QProgressDialog>
@@ -186,27 +187,34 @@ void ConfigureFilesystem::BuildSaveSync() {
     google_client_secret->setEchoMode(QLineEdit::Password);
     grid->addWidget(google_client_secret, 4, 1, 1, 2);
 
-    google_status = new QLabel(save_sync_group);
-    google_status->setWordWrap(true);
-    grid->addWidget(google_status, 5, 0, 1, 2);
+    // The status rows lead with save sync's badge: it spins while busy and checks off when done.
+    const auto status_row = [&](Spotlight::SyncBadge*& badge, QLabel*& label, int row) {
+        auto* line = new QHBoxLayout;
+        line->setSpacing(10);
+        badge = new Spotlight::SyncBadge(26, save_sync_group);
+        label = new QLabel(save_sync_group);
+        label->setWordWrap(true);
+        line->addWidget(badge, 0, Qt::AlignVCenter);
+        line->addWidget(label, 1);
+        grid->addLayout(line, row, 0, 1, 2);
+    };
+    status_row(google_badge, google_status, 5);
     google_sign_in = new QPushButton(save_sync_group);
     grid->addWidget(google_sign_in, 5, 2);
 
-    save_sync_last = new QLabel(save_sync_group);
-    save_sync_last->setWordWrap(true);
+    status_row(save_sync_badge, save_sync_last, 6);
     save_sync_last->setTextInteractionFlags(Qt::TextSelectableByMouse);
-    grid->addWidget(save_sync_last, 6, 0, 1, 2);
     save_sync_now = new QPushButton(tr("Sync now"), save_sync_group);
     grid->addWidget(save_sync_now, 6, 2);
 
     save_sync_help = new QLabel(save_sync_group);
     save_sync_help->setWordWrap(true);
     save_sync_help->setText(
-        tr("Lichii syncs every game's save when it opens and when Settings closes. Before a "
-           "game starts it takes the newer synced save; when it stops it sends this device's "
-           "save. A running game's save is never changed. If a save changed on two devices, the newest is kept and "
-           "the other is backed up in the save_sync_backups folder. Saves follow the profile "
-           "you play with on each device."));
+        tr("Lichii backs up your saves when it opens, while you play and when a game stops. "
+           "When you start a game whose save came from another computer, Lichii asks before "
+           "using it, and if both saves changed it lets you choose which to keep. The save "
+           "replaced is kept in the save_sync_backups folder. Saves follow the profile you "
+           "play with on each computer."));
     grid->addWidget(save_sync_help, 7, 0, 1, 3);
     grid->setColumnStretch(1, 1);
 
@@ -242,14 +250,19 @@ void ConfigureFilesystem::BuildSaveSync() {
 
 void ConfigureFilesystem::UpdateLastSyncText() {
     if (sync_now_watcher.isRunning()) {
-        save_sync_last->setText(tr("Syncing every game's save..."));
+        save_sync_badge->SetState(Spotlight::SyncBadge::State::Busy);
+        save_sync_last->setText(tr("Syncing your saves..."));
+        save_sync_last->setStyleSheet({});
         return;
     }
     const auto status = SaveSync::LastStatus();
     if (!status) {
+        save_sync_badge->SetState(Spotlight::SyncBadge::State::Idle);
         save_sync_last->setText(tr("Last sync: not yet this session."));
         return;
     }
+    save_sync_badge->SetState(status->failed ? Spotlight::SyncBadge::State::Problem
+                                             : Spotlight::SyncBadge::State::Done);
     const auto when = QDateTime::fromMSecsSinceEpoch(status->time_ms).toString(
         QLocale().timeFormat(QLocale::ShortFormat));
     save_sync_last->setText(tr("Last sync (%1): %2")
@@ -306,19 +319,23 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
         widget->setEnabled(enabled && !busy);
     }
     for (QWidget* widget :
-         {static_cast<QWidget*>(google_status), static_cast<QWidget*>(google_sign_in)}) {
+         {static_cast<QWidget*>(google_badge), static_cast<QWidget*>(google_status),
+          static_cast<QWidget*>(google_sign_in)}) {
         widget->setVisible(google);
         widget->setEnabled(enabled && !busy);
     }
     save_sync_now->setEnabled(enabled && !busy && !sync_now_watcher.isRunning());
     UpdateLastSyncText();
     if (busy && google_sign_in_stop) {
-        google_status->setText(tr("Waiting for Google in your browser..."));
+        google_badge->SetState(Spotlight::SyncBadge::State::Busy);
+        google_status->setText(tr("Waiting for Google... Finish signing in in your browser."));
         google_sign_in->setText(tr("Cancel"));
         google_sign_in->setEnabled(true);
     } else if (busy) {
+        google_badge->SetState(Spotlight::SyncBadge::State::Busy);
         google_status->setText(tr("Signing out..."));
     } else if (SaveSync::GoogleDrive::IsSignedIn()) {
+        google_badge->SetState(Spotlight::SyncBadge::State::Done);
         const auto email = SaveSync::GoogleDrive::AccountEmail();
         google_status->setText(email.empty()
                                    ? tr("Signed in to Google Drive.")
@@ -327,6 +344,7 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
                                          .arg(QString::fromStdString(email)));
         google_sign_in->setText(tr("Sign out"));
     } else {
+        google_badge->SetState(Spotlight::SyncBadge::State::Idle);
         google_status->setText(tr("Not signed in."));
         google_sign_in->setText(tr("Sign in with Google"));
     }

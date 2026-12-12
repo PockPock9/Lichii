@@ -333,6 +333,58 @@ std::string FetchAccountEmail(const std::string& access_token) {
     return json["user"].value("emailAddress", std::string{});
 }
 
+/// The page the browser shows when Google sends it back to Lichii.
+std::string SignInPage(bool signed_in) {
+    constexpr std::string_view page = R"(<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>Lichii</title>
+<style>
+:root{--bg:#0b0c10;--card:#15161e;--text:#fff;--soft:#b8b9c2;--line:rgba(255,255,255,.08);
+--tone:#7ee2a8;--accent:#ff6b95}
+@media (prefers-color-scheme:light){:root{--bg:#f6f4f8;--card:#fdfbfe;--text:#211d29;
+--soft:#5d5668;--line:rgba(33,29,41,.12);--tone:#176c46;--accent:#a61e53}}
+.problem{--tone:#ffd37a}
+@media (prefers-color-scheme:light){.problem{--tone:#795307}}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);
+color:var(--text);font:16px/1.5 "Segoe UI",system-ui,-apple-system,sans-serif}
+.card{width:min(420px,calc(100vw - 32px));padding:36px 32px 30px;text-align:center;
+background:var(--card);border:1px solid var(--line);border-radius:22px;
+box-shadow:0 18px 50px rgba(0,0,0,.35);animation:rise .5s cubic-bezier(.2,.8,.2,1)}
+.badge{width:84px;height:84px;margin:0 auto 18px}
+.ring{fill:none;stroke:var(--tone);stroke-width:5;stroke-linecap:round;stroke-dasharray:240;
+stroke-dashoffset:240;animation:draw .7s .15s ease-out forwards;transform:rotate(-90deg);
+transform-origin:50% 50%}
+.disc{fill:var(--tone);opacity:.14}
+.mark{fill:none;stroke:var(--tone);stroke-width:6;stroke-linecap:round;stroke-linejoin:round;
+stroke-dasharray:60;stroke-dashoffset:60;animation:draw .45s .7s ease-out forwards}
+h1{margin:0 0 8px;font-size:22px;font-weight:600}
+p{margin:0;color:var(--soft)}
+.brand{margin-top:22px;font-size:13px;color:var(--accent);font-weight:600;letter-spacing:.04em}
+@keyframes draw{to{stroke-dashoffset:0}}
+@keyframes rise{from{opacity:0;transform:translateY(12px) scale(.98)}}
+</style></head><body>
+<main class="card{CLASS}">
+<svg class="badge" viewBox="0 0 84 84" aria-hidden="true">
+<circle class="disc" cx="42" cy="42" r="36"/><circle class="ring" cx="42" cy="42" r="38"/>
+{MARK}</svg>
+<h1>{TITLE}</h1><p>{TEXT}</p><div class="brand">LICHII SAVE SYNC</div>
+</main></body></html>)";
+    std::string html{page};
+    const auto replace = [&html](std::string_view key, std::string_view value) {
+        html.replace(html.find(key), key.size(), value);
+    };
+    replace("{CLASS}", signed_in ? "" : " problem");
+    replace("{MARK}", signed_in ? R"(<path class="mark" d="M27 43l10 10 20-22"/>)"
+                                : R"(<path class="mark" d="M42 26v20M42 57v1"/>)");
+    replace("{TITLE}", signed_in ? "You're signed in" : "Sign-in not completed");
+    replace("{TEXT}", signed_in ? "Lichii can now keep your saves in Google Drive. You can close "
+                                  "this tab and go back to Lichii."
+                                : "Google Drive wasn't connected. You can close this tab and "
+                                  "try again from Lichii's settings.");
+    return html;
+}
+
 bool IsInvalidGrant(const httplib::Result& result) {
     if (!result || result->status != 400) {
         return false;
@@ -624,14 +676,10 @@ StoreResult SignIn(const std::string& client_id, const std::string& client_secre
         std::scoped_lock lock{mutex};
         if (request.has_param("error")) {
             denied = request.get_param_value("error");
-            response.set_content("Google Drive sign-in was not completed. You can close this "
-                                 "tab and go back to Lichii.",
-                                 "text/plain; charset=utf-8");
+            response.set_content(SignInPage(false), "text/html; charset=utf-8");
         } else {
             code = request.get_param_value("code");
-            response.set_content("Signed in to Google Drive. You can close this tab and go "
-                                 "back to Lichii.",
-                                 "text/plain; charset=utf-8");
+            response.set_content(SignInPage(true), "text/html; charset=utf-8");
         }
         cv.notify_all();
     });

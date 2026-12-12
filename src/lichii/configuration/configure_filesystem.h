@@ -13,6 +13,7 @@
 
 #include "frontend_common/save_sync.h"
 #include "frontend_common/save_sync_store.h"
+#include "lichii/spotlight/sync_status.h"
 
 class QCheckBox;
 class QComboBox;
@@ -79,6 +80,8 @@ private:
     QLabel* google_client_secret_label{};
     QLineEdit* google_client_secret{};
     QLabel* google_status{};
+    Spotlight::SyncBadge* google_badge{};
+    Spotlight::SyncBadge* save_sync_badge{};
     QPushButton* google_sign_in{};
     QLabel* save_sync_help{};
     QLabel* save_sync_last{};

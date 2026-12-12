@@ -36,6 +36,7 @@
 #include "qt_common/util/game.h"
 #include "lichii/compatibility_report.h"
 #include "lichii/hotkeys.h"
+#include "lichii/spotlight/sync_status.h"
 #include "lichii/user_data_migration.h"
 
 #ifdef Q_OS_WIN
@@ -604,6 +605,12 @@ private:
     void StartSaveSyncAll();
     /// The bottom status bar is hidden in this UI: save sync problems need a visible window.
     void ShowSaveSyncProblem(const QString& message);
+    /// The save sync toast in the window's corner; hold_ms < 0 keeps it up (still syncing).
+    void ShowSaveSyncToast(Spotlight::SyncBadge::State state, const QString& title,
+                           const QString& detail = {}, int hold_ms = 3200);
+    void HideSaveSyncToast();
+    /// "Google Drive" or "your sync folder", for the sync messages.
+    QString SaveSyncPlace() const;
 
     std::unique_ptr<Ui::MainWindow> ui;
 
@@ -614,6 +621,7 @@ private:
     u64 save_sync_title_id{};
     QString save_sync_title_name;
     QTimer save_sync_play_timer;
+    Spotlight::SyncToast* save_sync_toast = nullptr;
     /// Save commits last seen and last sent, and when each happened.
     u64 save_sync_commits_seen{};
     u64 save_sync_commits_sent{};

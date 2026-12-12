@@ -302,6 +302,7 @@ add_executable(lichii
     spotlight/shader_chip.cpp spotlight/shader_chip.h
     spotlight/startup_prompt.cpp spotlight/startup_prompt.h
     spotlight/stopping_overlay.cpp spotlight/stopping_overlay.h
+    spotlight/sync_status.cpp spotlight/sync_status.h
     spotlight/style.cpp spotlight/style.h
 
     data_dialog.h data_dialog.cpp
