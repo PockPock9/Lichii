@@ -64,6 +64,7 @@ private:
     void UpdateSaveSyncControls();
     void OnGoogleSignInClicked();
     void OnSyncNowClicked();
+    void OnWebDavTestClicked();
     void ApplySaveSyncSettings();
     void UpdateLastSyncText();
 
@@ -75,6 +76,15 @@ private:
     QLabel* save_sync_folder_label{};
     QLineEdit* save_sync_folder{};
     QToolButton* save_sync_folder_button{};
+    QLabel* webdav_url_label{};
+    QLineEdit* webdav_url{};
+    QLabel* webdav_user_label{};
+    QLineEdit* webdav_user{};
+    QLabel* webdav_password_label{};
+    QLineEdit* webdav_password{};
+    Spotlight::SyncBadge* webdav_badge{};
+    QLabel* webdav_status{};
+    QPushButton* webdav_test{};
     QLabel* google_client_id_label{};
     QLineEdit* google_client_id{};
     QLabel* google_client_secret_label{};
@@ -88,5 +98,8 @@ private:
     QPushButton* save_sync_now{};
     QFutureWatcher<SaveSync::Summary> sync_now_watcher;
     QFutureWatcher<SaveSync::StoreResult> google_watcher;
+    QFutureWatcher<SaveSync::StoreResult> webdav_watcher;
+    /// The last connection check, until the address or account is edited.
+    std::optional<SaveSync::StoreResult> webdav_result;
     std::optional<std::stop_source> google_sign_in_stop;
 };

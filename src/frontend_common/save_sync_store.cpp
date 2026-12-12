@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -897,6 +898,478 @@ void SignOut() {
 
 } // namespace GoogleDrive
 
+// ---------------------------------------------------------------------------------------------
+// WebDAV store
+
+namespace {
+
+constexpr std::string_view WebDavFolder = "Lichii%20Save%20Sync/";
+/// Save information and folder listings are small; this bounds what a server can make Lichii
+/// hold in memory for them.
+constexpr std::size_t MaxListingBytes = std::size_t{16} << 20;
+
+std::filesystem::path WebDavSecretPath() {
+    return FS::GetEdenPath(FS::EdenPath::ConfigDir) / "save_sync_webdav.json";
+}
+
+std::mutex webdav_secret_mutex;
+
+std::string LoadWebDavPassword() {
+    std::scoped_lock lock{webdav_secret_mutex};
+    std::string text;
+    if (!ReadWholeFile(WebDavSecretPath(), text)) {
+        return {};
+    }
+    const auto json = nlohmann::json::parse(text, nullptr, false);
+    if (!json.is_object()) {
+        return {};
+    }
+#ifdef _WIN32
+    const auto it = json.find("protected_password");
+    if (it == json.end() || !it->is_string()) {
+        return {};
+    }
+    return UnprotectSecret(it->get<std::string>()).value_or(std::string{});
+#else
+    const auto it = json.find("password");
+    return it != json.end() && it->is_string() ? it->get<std::string>() : std::string{};
+#endif
+}
+
+bool IsHexDigit(char c) {
+    return std::isxdigit(static_cast<unsigned char>(c)) != 0;
+}
+
+std::string PercentDecode(std::string_view text) {
+    std::string out;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] == '%' && i + 2 < text.size() && IsHexDigit(text[i + 1]) &&
+            IsHexDigit(text[i + 2])) {
+            out += static_cast<char>(std::stoi(std::string{text.substr(i + 1, 2)}, nullptr, 16));
+            i += 2;
+        } else {
+            out += text[i];
+        }
+    }
+    return out;
+}
+
+/// Encodes a path typed by the player, keeping '/' and escapes already in it.
+std::string EncodePath(std::string_view path) {
+    std::string out;
+    for (std::size_t i = 0; i < path.size(); ++i) {
+        const char c = path[i];
+        const auto u = static_cast<unsigned char>(c);
+        const bool escape = c == '%' && i + 2 < path.size() && IsHexDigit(path[i + 1]) &&
+                            IsHexDigit(path[i + 2]);
+        if (std::isalnum(u) || escape || std::string_view{"/-._~!$&'()*+,;=:@"}.find(c) !=
+                                              std::string_view::npos) {
+            out += c;
+        } else {
+            out += fmt::format("%{:02X}", u);
+        }
+    }
+    return out;
+}
+
+/// True for a host on this network: loopback, private and link-local addresses, a name with
+/// no dot (a NAS's name on the home network) and .local or .home.arpa names.
+bool IsLocalHost(std::string host) {
+    for (auto& c : host) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    if (host.starts_with('[')) {
+        // IPv6: loopback, unique local (fc00::/7) and link-local (fe80::/10).
+        const auto inner = host.substr(1, host.size() - 2);
+        return inner == "::1" || inner.starts_with("fc") || inner.starts_with("fd") ||
+               inner.starts_with("fe8") || inner.starts_with("fe9") ||
+               inner.starts_with("fea") || inner.starts_with("feb");
+    }
+    if (host == "localhost" || host.ends_with(".local") || host.ends_with(".home.arpa")) {
+        return true;
+    }
+    std::array<int, 4> octets{};
+    std::size_t index = 0;
+    std::size_t start = 0;
+    bool numeric = true;
+    while (numeric && index < 4) {
+        const auto end = host.find('.', start);
+        const auto part = host.substr(start, end == std::string::npos ? end : end - start);
+        if (part.empty() || part.size() > 3 ||
+            !std::all_of(part.begin(), part.end(),
+                         [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
+            numeric = false;
+            break;
+        }
+        octets[index++] = std::stoi(part);
+        if (end == std::string::npos) {
+            break;
+        }
+        start = end + 1;
+    }
+    if (numeric && index == 4 && host.find('.', start) == std::string::npos) {
+        const auto [a, b, c, d] = octets;
+        return a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) ||
+               (a == 192 && b == 168) || (a == 169 && b == 254);
+    }
+    return host.find('.') == std::string::npos;
+}
+
+std::string DescribeWebDavFailure(const httplib::Result& result, std::string_view action) {
+    if (!result) {
+        return fmt::format("Could not reach the WebDAV server to {} ({}).", action,
+                           httplib::to_string(result.error()));
+    }
+    switch (result->status) {
+    case 401:
+        return "The WebDAV server refused the user name or password.";
+    case 403:
+        return fmt::format("The WebDAV server does not allow Lichii to {}.", action);
+    case 301:
+    case 302:
+    case 307:
+    case 308:
+        return "The WebDAV server sent Lichii to another address. Check the address in "
+               "Settings (it may need https:// or a different path).";
+    case 507:
+        return "The WebDAV server is out of space.";
+    default:
+        return fmt::format("The WebDAV server could not {} (HTTP {}).", action, result->status);
+    }
+}
+
+/// The last path segment of every <href> in a PROPFIND reply, decoded.
+std::vector<std::string> ListedNames(std::string_view xml) {
+    std::vector<std::string> names;
+    std::size_t pos = 0;
+    while ((pos = xml.find("href>", pos)) != std::string_view::npos) {
+        const auto at = pos;
+        const auto content = at + 5;
+        pos = content;
+        // An opening tag: "<href>" or "<prefix:href>", not "</d:href>" or text that says href>.
+        const auto tag = at == 0 ? std::string_view::npos : xml.rfind('<', at - 1);
+        if (tag == std::string_view::npos) {
+            continue;
+        }
+        const auto prefix = xml.substr(tag + 1, at - tag - 1);
+        if (!prefix.empty() &&
+            (prefix.back() != ':' ||
+             !std::all_of(prefix.begin(), prefix.end() - 1, [](char c) {
+                 return std::isalnum(static_cast<unsigned char>(c)) || c == '_' || c == '-';
+             }))) {
+            continue;
+        }
+        const auto end = xml.find('<', content);
+        if (end == std::string_view::npos) {
+            break;
+        }
+        auto href = xml.substr(content, end - content);
+        while (!href.empty() && (href.back() == '/' || std::isspace(static_cast<unsigned char>(
+                                                           href.back())))) {
+            href.remove_suffix(1);
+        }
+        names.push_back(PercentDecode(href.substr(href.rfind('/') + 1)));
+    }
+    return names;
+}
+
+/// Reads a small reply, refusing one larger than max_bytes.
+httplib::Result GetCapped(httplib::Client& client, const std::string& path, std::string& body,
+                          std::size_t max_bytes, bool& too_large) {
+    body.clear();
+    too_large = false;
+    return client.Get(path, httplib::Headers{}, [&](const char* data, std::size_t length) {
+        if (body.size() + length > max_bytes) {
+            too_large = true;
+            return false;
+        }
+        body.append(data, length);
+        return true;
+    });
+}
+
+httplib::Client MakeWebDavClient(const std::string& origin, const std::string& user,
+                                 const std::string& password, int timeout_seconds) {
+    auto client = MakeClient(origin, timeout_seconds);
+    if (!user.empty() || !password.empty()) {
+        client.set_basic_auth(user, password);
+    }
+    // A redirect would resend the password wherever the server points: never follow one.
+    client.set_follow_location(false);
+    return client;
+}
+
+httplib::Result Propfind(httplib::Client& client, const std::string& path, int depth) {
+    httplib::Request request;
+    request.method = "PROPFIND";
+    request.path = path;
+    request.set_header("Depth", std::to_string(depth));
+    request.set_header("Content-Type", "application/xml; charset=utf-8");
+    request.body = R"(<?xml version="1.0" encoding="utf-8"?>)"
+                   R"(<d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>)";
+    return client.send(request);
+}
+
+} // namespace
+
+WebDavStore::WebDavStore(std::string origin_, std::string path_, std::string user_,
+                         std::string password_)
+    : origin{std::move(origin_)}, folder{std::move(path_) + std::string{WebDavFolder}},
+      user{std::move(user_)}, password{std::move(password_)} {}
+
+std::string WebDavStore::FilePath(u64 title_id, std::string_view suffix) const {
+    return folder + TitleName(title_id) + std::string{suffix};
+}
+
+StoreResult WebDavStore::EnsureFolder() {
+    if (folder_ready) {
+        return {};
+    }
+    auto client = MakeWebDavClient(origin, user, password, TimeoutSeconds);
+    httplib::Request request;
+    request.method = "MKCOL";
+    request.path = folder;
+    const auto result = client.send(request);
+    // 405: the folder is already there.
+    if (!result || (result->status != 201 && result->status != 405)) {
+        return StoreResult::Fail(DescribeWebDavFailure(result, "create the Lichii Save Sync folder"));
+    }
+    folder_ready = true;
+    return {};
+}
+
+StoreResult WebDavStore::GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) {
+    meta.reset();
+    auto client = MakeWebDavClient(origin, user, password, TimeoutSeconds);
+    std::string body;
+    bool too_large = false;
+    const auto result = GetCapped(client, FilePath(title_id, ".json"), body, MaxListingBytes,
+                                  too_large);
+    if (result && result->status == 404) {
+        return {};
+    }
+    if (too_large) {
+        return StoreResult::Fail("The synced save information on the WebDAV server is damaged.");
+    }
+    if (!result || result->status != 200) {
+        return StoreResult::Fail(DescribeWebDavFailure(result, "read the synced save"));
+    }
+    meta = MetaFromJson(nlohmann::json::parse(body, nullptr, false));
+    if (!meta) {
+        return StoreResult::Fail("The synced save information on the WebDAV server is damaged.");
+    }
+    return {};
+}
+
+StoreResult WebDavStore::Download(u64 title_id, std::string& blob) {
+    auto client = MakeWebDavClient(origin, user, password, TransferTimeoutSeconds);
+    bool too_large = false;
+    const auto result = GetCapped(client, FilePath(title_id, ".lsave"), blob, MaxSaveBytes,
+                                  too_large);
+    if (too_large) {
+        blob.clear();
+        return StoreResult::Fail("The synced save is larger than Lichii accepts (1 GiB).");
+    }
+    if (!result || result->status != 200) {
+        blob.clear();
+        return StoreResult::Fail(DescribeWebDavFailure(result, "download the save"));
+    }
+    return {};
+}
+
+StoreResult WebDavStore::Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) {
+    if (auto ready = EnsureFolder(); !ready.ok) {
+        return ready;
+    }
+    // The blob goes first and the information after it, as in the folder store: a reader that
+    // sees new information with an old blob finds the hash wrong and waits.
+    auto client = MakeWebDavClient(origin, user, password, TransferTimeoutSeconds);
+    const auto put = client.Put(FilePath(title_id, ".lsave"), blob, "application/octet-stream");
+    if (!put || (put->status != 200 && put->status != 201 && put->status != 204)) {
+        return StoreResult::Fail(DescribeWebDavFailure(put, "upload the save"));
+    }
+    const auto info = client.Put(FilePath(title_id, ".json"), MetaToJson(meta).dump(2),
+                                 "application/json");
+    if (!info || (info->status != 200 && info->status != 201 && info->status != 204)) {
+        return StoreResult::Fail(DescribeWebDavFailure(info, "upload the save information"));
+    }
+    return {};
+}
+
+StoreResult WebDavStore::List(std::vector<u64>& title_ids) {
+    title_ids.clear();
+    auto client = MakeWebDavClient(origin, user, password, TimeoutSeconds);
+    const auto result = Propfind(client, folder, 1);
+    if (result && result->status == 404) {
+        // Nothing synced yet.
+        return {};
+    }
+    if (!result || result->status != 207) {
+        return StoreResult::Fail(DescribeWebDavFailure(result, "list synced saves"));
+    }
+    if (result->body.size() > MaxListingBytes) {
+        return StoreResult::Fail("The WebDAV server sent an unexpectedly large folder listing.");
+    }
+    folder_ready = true;
+    for (const auto& name : ListedNames(result->body)) {
+        if (const auto title = TitleFromName(name, ".json")) {
+            title_ids.push_back(*title);
+        }
+    }
+    std::sort(title_ids.begin(), title_ids.end());
+    title_ids.erase(std::unique(title_ids.begin(), title_ids.end()), title_ids.end());
+    return {};
+}
+
+std::string WebDavStore::Where() const {
+    const auto scheme_end = origin.find("://");
+    return fmt::format("WebDAV ({})", scheme_end == std::string::npos
+                                          ? origin
+                                          : origin.substr(scheme_end + 3));
+}
+
+namespace WebDav {
+
+std::optional<Address> ParseAddress(std::string_view url, std::string& error) {
+    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.front()))) {
+        url.remove_prefix(1);
+    }
+    while (!url.empty() && std::isspace(static_cast<unsigned char>(url.back()))) {
+        url.remove_suffix(1);
+    }
+    std::string lower{url.substr(0, 8)};
+    for (auto& c : lower) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    bool secure = false;
+    if (lower.starts_with("https://")) {
+        secure = true;
+        url.remove_prefix(8);
+    } else if (lower.starts_with("http://")) {
+        url.remove_prefix(7);
+    } else {
+        error = "Enter the WebDAV address starting with https://";
+        return std::nullopt;
+    }
+    const auto path_start = url.find_first_of("/?#");
+    const auto authority = url.substr(0, path_start);
+    std::string_view path = path_start == std::string_view::npos ? "/" : url.substr(path_start);
+    if (const auto query = path.find_first_of("?#"); query != std::string_view::npos) {
+        if (query == 0) {
+            path = "/";
+        } else {
+            path = path.substr(0, query);
+        }
+    }
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        error = authority.empty() ? "The WebDAV address has no server name."
+                                  : "Put the user name in its own field, not in the address.";
+        return std::nullopt;
+    }
+    // Split off the port, minding IPv6 literals in brackets.
+    std::string_view host = authority;
+    std::string_view port;
+    if (host.starts_with('[')) {
+        const auto close = host.find(']');
+        if (close == std::string_view::npos) {
+            error = "The WebDAV address is not valid.";
+            return std::nullopt;
+        }
+        if (close + 1 < host.size()) {
+            if (host[close + 1] != ':') {
+                error = "The WebDAV address is not valid.";
+                return std::nullopt;
+            }
+            port = host.substr(close + 2);
+        }
+        host = host.substr(0, close + 1);
+    } else if (const auto colon = host.rfind(':'); colon != std::string_view::npos) {
+        port = host.substr(colon + 1);
+        host = host.substr(0, colon);
+    }
+    if (host.empty() || port.size() > 5 ||
+        !std::all_of(port.begin(), port.end(),
+                     [](char c) { return std::isdigit(static_cast<unsigned char>(c)); }) ||
+        (!port.empty() && (std::stoi(std::string{port}) < 1 ||
+                           std::stoi(std::string{port}) > 65535)) ||
+        host.find_first_of(" \t\\\"<>") != std::string_view::npos) {
+        error = "The WebDAV address is not valid.";
+        return std::nullopt;
+    }
+    if (!secure && !IsLocalHost(std::string{host})) {
+        error = "Use an https:// address: plain http would send your password unprotected "
+                "over the internet. (http:// is allowed only for a server on your own network.)";
+        return std::nullopt;
+    }
+    Address address;
+    address.host = std::string{host};
+    address.origin = fmt::format("{}://{}", secure ? "https" : "http", authority);
+    address.path = EncodePath(path);
+    if (!address.path.starts_with('/')) {
+        address.path.insert(0, 1, '/');
+    }
+    if (!address.path.ends_with('/')) {
+        address.path += '/';
+    }
+    // "..", once decoded, would step outside the folder the player named.
+    if (PercentDecode(address.path).find("/../") != std::string::npos) {
+        error = "The WebDAV address is not valid.";
+        return std::nullopt;
+    }
+    return address;
+}
+
+bool HasPassword() {
+    return !LoadWebDavPassword().empty();
+}
+
+StoreResult SavePassword(const std::string& password) {
+    std::scoped_lock lock{webdav_secret_mutex};
+    nlohmann::json json = nlohmann::json::object();
+#ifdef _WIN32
+    const auto sealed = ProtectSecret(password);
+    if (!sealed) {
+        return StoreResult::Fail("Lichii could not encrypt the WebDAV password.");
+    }
+    json["protected_password"] = *sealed;
+#else
+    json["password"] = password;
+#endif
+    if (!WriteFileAtomic(WebDavSecretPath(), json.dump(), true)) {
+        return StoreResult::Fail("Lichii could not store the WebDAV password.");
+    }
+    return {};
+}
+
+void ForgetPassword() {
+    std::scoped_lock lock{webdav_secret_mutex};
+    std::error_code ec;
+    std::filesystem::remove(WebDavSecretPath(), ec);
+}
+
+StoreResult TestConnection(const std::string& url, const std::string& user) {
+    std::string error;
+    const auto address = ParseAddress(url, error);
+    if (!address) {
+        return StoreResult::Fail(error);
+    }
+    const auto password = LoadWebDavPassword();
+    if (!user.empty() && password.empty()) {
+        return StoreResult::Fail("Enter the password for this user name.");
+    }
+    auto client = MakeWebDavClient(address->origin, user, password, TimeoutSeconds);
+    const auto result = Propfind(client, address->path, 0);
+    if (result && result->status == 404) {
+        return StoreResult::Fail("There is no folder at that WebDAV address.");
+    }
+    if (!result || result->status != 207) {
+        return StoreResult::Fail(DescribeWebDavFailure(result, "open the folder"));
+    }
+    return {};
+}
+
+} // namespace WebDav
+
 std::unique_ptr<Store> MakeConfiguredStore(std::string& error) {
     const auto& backend = Settings::values.save_sync_backend.GetValue();
     if (backend == "folder") {
@@ -919,6 +1392,25 @@ std::unique_ptr<Store> MakeConfiguredStore(std::string& error) {
             return nullptr;
         }
         return std::make_unique<GoogleDriveStore>(id, secret);
+    }
+    if (backend == "webdav") {
+        const auto& url = Settings::values.save_sync_webdav_url.GetValue();
+        if (url.empty()) {
+            error = "Enter the WebDAV address in Settings > Filesystem > Save Sync.";
+            return nullptr;
+        }
+        const auto address = WebDav::ParseAddress(url, error);
+        if (!address) {
+            return nullptr;
+        }
+        const auto& user = Settings::values.save_sync_webdav_user.GetValue();
+        auto password = LoadWebDavPassword();
+        if (!user.empty() && password.empty()) {
+            error = "Enter the WebDAV password in Settings > Filesystem > Save Sync.";
+            return nullptr;
+        }
+        return std::make_unique<WebDavStore>(address->origin, address->path, user,
+                                             std::move(password));
     }
     error = fmt::format("Unknown save sync storage '{}'.", backend);
     return nullptr;

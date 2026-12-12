@@ -121,6 +121,59 @@ void SignOut();
 
 } // namespace GoogleDrive
 
+/// Stores saves on a WebDAV server: Nextcloud, ownCloud, a Synology or QNAP NAS, Koofr, Box...
+/// Layout as the folder store: <address>/Lichii Save Sync/<TITLE>.lsave and <TITLE>.json.
+class WebDavStore final : public Store {
+public:
+    /// origin is "https://host:port"; path is the folder at that address, '/'-terminated and
+    /// percent-encoded, as WebDav::ParseAddress returns them.
+    WebDavStore(std::string origin, std::string path, std::string user, std::string password);
+
+    StoreResult GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) override;
+    StoreResult Download(u64 title_id, std::string& blob) override;
+    StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) override;
+    StoreResult List(std::vector<u64>& title_ids) override;
+    std::string Where() const override;
+
+private:
+    StoreResult EnsureFolder();
+    std::string FilePath(u64 title_id, std::string_view suffix) const;
+
+    std::string origin;
+    std::string folder;
+    std::string user;
+    std::string password;
+    bool folder_ready{};
+};
+
+namespace WebDav {
+
+struct Address {
+    /// "https://host:port", for the HTTP client.
+    std::string origin;
+    /// The folder at the address, starting and ending with '/', percent-encoded.
+    std::string path;
+    /// The host alone, for the UI.
+    std::string host;
+};
+
+/// Splits and checks a server address. Plain http is refused unless the server is on this
+/// network (a private or loopback address, or a .local name), since it would send the password
+/// readable to anyone in between. Sets error and returns nullopt when the address can't be used.
+std::optional<Address> ParseAddress(std::string_view url, std::string& error);
+
+/// True when a WebDAV password is stored on this device.
+bool HasPassword();
+/// Stores the password readable by this user only; on Windows it is also encrypted.
+StoreResult SavePassword(const std::string& password);
+void ForgetPassword();
+
+/// Signs in with the stored password and reads the folder at the address, changing nothing on
+/// the server.
+StoreResult TestConnection(const std::string& url, const std::string& user);
+
+} // namespace WebDav
+
 /// The store the settings ask for, or nullptr with error set when sync can't run.
 std::unique_ptr<Store> MakeConfiguredStore(std::string& error);
 

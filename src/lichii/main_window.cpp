@@ -8444,8 +8444,11 @@ void MainWindow::HideSaveSyncToast() {
 }
 
 QString MainWindow::SaveSyncPlace() const {
-    return Settings::values.save_sync_backend.GetValue() == "folder" ? tr("your sync folder")
-                                                                      : tr("Google Drive");
+    const auto& backend = Settings::values.save_sync_backend.GetValue();
+    if (backend == "folder") {
+        return tr("your sync folder");
+    }
+    return backend == "webdav" ? tr("your WebDAV server") : tr("Google Drive");
 }
 
 void MainWindow::WaitForSaveSync() {

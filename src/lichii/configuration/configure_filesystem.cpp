@@ -62,6 +62,7 @@ ConfigureFilesystem::ConfigureFilesystem(QWidget* parent)
 }
 
 ConfigureFilesystem::~ConfigureFilesystem() {
+    webdav_watcher.waitForFinished();
     // The sign-in owns copies of everything it uses; stop it waiting for the browser.
     if (google_sign_in_stop) {
         google_sign_in_stop->request_stop();
@@ -111,6 +112,10 @@ void ConfigureFilesystem::SetConfiguration() {
         QString::fromStdString(Settings::values.save_sync_google_client_id.GetValue()));
     google_client_secret->setText(
         QString::fromStdString(Settings::values.save_sync_google_client_secret.GetValue()));
+    webdav_url->setText(QString::fromStdString(Settings::values.save_sync_webdav_url.GetValue()));
+    webdav_user->setText(
+        QString::fromStdString(Settings::values.save_sync_webdav_user.GetValue()));
+    webdav_password->clear();
 
     UpdateEnabledControls();
     UpdateSaveSyncControls();
@@ -145,6 +150,19 @@ void ConfigureFilesystem::ApplySaveSyncSettings() {
     Settings::values.save_sync_google_client_id = google_client_id->text().trimmed().toStdString();
     Settings::values.save_sync_google_client_secret =
         google_client_secret->text().trimmed().toStdString();
+    Settings::values.save_sync_webdav_url = webdav_url->text().trimmed().toStdString();
+    Settings::values.save_sync_webdav_user = webdav_user->text().trimmed().toStdString();
+    // The field shows nothing once a password is stored: a typed one replaces it, an empty
+    // field keeps it. Clearing the user name and password signs out.
+    if (!webdav_password->text().isEmpty()) {
+        const auto saved = SaveSync::WebDav::SavePassword(webdav_password->text().toStdString());
+        webdav_password->clear();
+        if (!saved.ok) {
+            QMessageBox::warning(this, tr("WebDAV"), QString::fromStdString(saved.error));
+        }
+    } else if (webdav_user->text().trimmed().isEmpty()) {
+        SaveSync::WebDav::ForgetPassword();
+    }
 }
 
 void ConfigureFilesystem::BuildSaveSync() {
@@ -159,7 +177,9 @@ void ConfigureFilesystem::BuildSaveSync() {
     save_sync_backend = new QComboBox(save_sync_group);
     save_sync_backend->setObjectName(QStringLiteral("save_sync_backend"));
     save_sync_backend->addItem(tr("Google Drive"), QStringLiteral("google_drive"));
-    save_sync_backend->addItem(tr("A synced folder"), QStringLiteral("folder"));
+    save_sync_backend->addItem(tr("WebDAV (Nextcloud, NAS, Koofr...)"), QStringLiteral("webdav"));
+    save_sync_backend->addItem(tr("A synced folder (Syncthing, iCloud Drive...)"),
+                               QStringLiteral("folder"));
     grid->addWidget(save_sync_backend, 1, 1, 1, 2);
 
     save_sync_folder_label = new QLabel(tr("Folder"), save_sync_group);
@@ -167,25 +187,45 @@ void ConfigureFilesystem::BuildSaveSync() {
     save_sync_folder = new QLineEdit(save_sync_group);
     save_sync_folder->setObjectName(QStringLiteral("save_sync_folder"));
     save_sync_folder->setPlaceholderText(
-        tr("A folder Google Drive, iCloud Drive, OneDrive or Dropbox keeps in sync"));
+        tr("A folder Syncthing, iCloud Drive, OneDrive or Dropbox keeps in sync"));
     grid->addWidget(save_sync_folder, 2, 1);
     save_sync_folder_button = new QToolButton(save_sync_group);
     save_sync_folder_button->setText(QStringLiteral("..."));
     grid->addWidget(save_sync_folder_button, 2, 2);
 
+    webdav_url_label = new QLabel(tr("Server address"), save_sync_group);
+    grid->addWidget(webdav_url_label, 3, 0);
+    webdav_url = new QLineEdit(save_sync_group);
+    webdav_url->setObjectName(QStringLiteral("save_sync_webdav_url"));
+    webdav_url->setPlaceholderText(
+        QStringLiteral("https://cloud.example.com/remote.php/dav/files/you/"));
+    grid->addWidget(webdav_url, 3, 1, 1, 2);
+
+    webdav_user_label = new QLabel(tr("User name"), save_sync_group);
+    grid->addWidget(webdav_user_label, 4, 0);
+    webdav_user = new QLineEdit(save_sync_group);
+    webdav_user->setObjectName(QStringLiteral("save_sync_webdav_user"));
+    grid->addWidget(webdav_user, 4, 1, 1, 2);
+
+    webdav_password_label = new QLabel(tr("Password"), save_sync_group);
+    grid->addWidget(webdav_password_label, 5, 0);
+    webdav_password = new QLineEdit(save_sync_group);
+    webdav_password->setEchoMode(QLineEdit::Password);
+    grid->addWidget(webdav_password, 5, 1, 1, 2);
+
     google_client_id_label = new QLabel(tr("OAuth client ID"), save_sync_group);
-    grid->addWidget(google_client_id_label, 3, 0);
+    grid->addWidget(google_client_id_label, 6, 0);
     google_client_id = new QLineEdit(save_sync_group);
     google_client_id->setObjectName(QStringLiteral("save_sync_google_client_id"));
     google_client_id->setPlaceholderText(QStringLiteral("…apps.googleusercontent.com"));
-    grid->addWidget(google_client_id, 3, 1, 1, 2);
+    grid->addWidget(google_client_id, 6, 1, 1, 2);
 
     google_client_secret_label = new QLabel(tr("OAuth client secret"), save_sync_group);
-    grid->addWidget(google_client_secret_label, 4, 0);
+    grid->addWidget(google_client_secret_label, 7, 0);
     google_client_secret = new QLineEdit(save_sync_group);
     google_client_secret->setObjectName(QStringLiteral("save_sync_google_client_secret"));
     google_client_secret->setEchoMode(QLineEdit::Password);
-    grid->addWidget(google_client_secret, 4, 1, 1, 2);
+    grid->addWidget(google_client_secret, 7, 1, 1, 2);
 
     // The status rows lead with save sync's badge: it spins while busy and checks off when done.
     const auto status_row = [&](Spotlight::SyncBadge*& badge, QLabel*& label, int row) {
@@ -199,14 +239,18 @@ void ConfigureFilesystem::BuildSaveSync() {
         line->addWidget(label, 1);
         grid->addLayout(line, row, 0, 1, 2);
     };
-    status_row(google_badge, google_status, 5);
+    status_row(google_badge, google_status, 8);
     google_sign_in = new QPushButton(save_sync_group);
-    grid->addWidget(google_sign_in, 5, 2);
+    grid->addWidget(google_sign_in, 8, 2);
 
-    status_row(save_sync_badge, save_sync_last, 6);
+    status_row(webdav_badge, webdav_status, 9);
+    webdav_test = new QPushButton(tr("Check connection"), save_sync_group);
+    grid->addWidget(webdav_test, 9, 2);
+
+    status_row(save_sync_badge, save_sync_last, 10);
     save_sync_last->setTextInteractionFlags(Qt::TextSelectableByMouse);
     save_sync_now = new QPushButton(tr("Sync now"), save_sync_group);
-    grid->addWidget(save_sync_now, 6, 2);
+    grid->addWidget(save_sync_now, 10, 2);
 
     save_sync_help = new QLabel(save_sync_group);
     save_sync_help->setWordWrap(true);
@@ -216,7 +260,7 @@ void ConfigureFilesystem::BuildSaveSync() {
            "using it, and if both saves changed it lets you choose which to keep. The save "
            "replaced is kept in the save_sync_backups folder. Saves follow the profile you "
            "play with on each computer."));
-    grid->addWidget(save_sync_help, 7, 0, 1, 3);
+    grid->addWidget(save_sync_help, 11, 0, 1, 3);
     grid->setColumnStretch(1, 1);
 
     ui->verticalLayout_3->addWidget(save_sync_group);
@@ -235,6 +279,17 @@ void ConfigureFilesystem::BuildSaveSync() {
     connect(google_sign_in, &QPushButton::clicked, this,
             &ConfigureFilesystem::OnGoogleSignInClicked);
     connect(save_sync_now, &QPushButton::clicked, this, &ConfigureFilesystem::OnSyncNowClicked);
+    connect(webdav_test, &QPushButton::clicked, this, &ConfigureFilesystem::OnWebDavTestClicked);
+    for (QLineEdit* edit : {webdav_url, webdav_user, webdav_password}) {
+        connect(edit, &QLineEdit::textEdited, this, [this] {
+            webdav_result.reset();
+            UpdateSaveSyncControls();
+        });
+    }
+    connect(&webdav_watcher, &QFutureWatcher<SaveSync::StoreResult>::finished, this, [this] {
+        webdav_result = webdav_watcher.result();
+        UpdateSaveSyncControls();
+    });
     connect(&sync_now_watcher, &QFutureWatcher<SaveSync::Summary>::finished, this, [this] {
         UpdateLastSyncText();
         UpdateSaveSyncControls();
@@ -296,16 +351,48 @@ void ConfigureFilesystem::OnSyncNowClicked() {
 
 void ConfigureFilesystem::UpdateSaveSyncControls() {
     const bool enabled = save_sync_enabled->isChecked();
-    const bool google = save_sync_backend->currentData().toString() ==
-                        QStringLiteral("google_drive");
+    const auto backend = save_sync_backend->currentData().toString();
+    const bool google = backend == QStringLiteral("google_drive");
+    const bool folder = backend == QStringLiteral("folder");
+    const bool webdav = backend == QStringLiteral("webdav");
+    const bool checking = webdav_watcher.isRunning();
     const bool busy = google_watcher.isRunning();
 
     save_sync_backend->setEnabled(enabled);
     for (QWidget* widget : {static_cast<QWidget*>(save_sync_folder_label),
                             static_cast<QWidget*>(save_sync_folder),
                             static_cast<QWidget*>(save_sync_folder_button)}) {
-        widget->setVisible(!google);
+        widget->setVisible(folder);
         widget->setEnabled(enabled);
+    }
+    for (QWidget* widget :
+         {static_cast<QWidget*>(webdav_url_label), static_cast<QWidget*>(webdav_url),
+          static_cast<QWidget*>(webdav_user_label), static_cast<QWidget*>(webdav_user),
+          static_cast<QWidget*>(webdav_password_label), static_cast<QWidget*>(webdav_password),
+          static_cast<QWidget*>(webdav_badge), static_cast<QWidget*>(webdav_status),
+          static_cast<QWidget*>(webdav_test)}) {
+        widget->setVisible(webdav);
+        widget->setEnabled(enabled && !checking);
+    }
+    const bool has_password = SaveSync::WebDav::HasPassword();
+    webdav_password->setPlaceholderText(has_password ? tr("Saved. Type a new one to replace it.")
+                                                     : QString{});
+    if (checking) {
+        webdav_badge->SetState(Spotlight::SyncBadge::State::Busy);
+        webdav_status->setText(tr("Connecting to the server..."));
+    } else if (webdav_result && webdav_result->ok) {
+        webdav_badge->SetState(Spotlight::SyncBadge::State::Done);
+        webdav_status->setText(tr("Connected. Use the same address and account on your other "
+                                  "devices."));
+    } else if (webdav_result) {
+        webdav_badge->SetState(Spotlight::SyncBadge::State::Problem);
+        webdav_status->setText(QString::fromStdString(webdav_result->error));
+    } else {
+        webdav_badge->SetState(Spotlight::SyncBadge::State::Idle);
+        webdav_status->setText(
+            has_password ? tr("Password saved on this computer.")
+                         : tr("Enter your server's WebDAV address. Nextcloud shows it under "
+                              "Files > Settings > WebDAV."));
     }
     // A build with its own Google client needs nothing but the sign-in; the client fields only
     // show without one, or when a client was already entered (it overrides the built-in).
@@ -325,7 +412,7 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
         widget->setVisible(google);
         widget->setEnabled(enabled && !busy);
     }
-    save_sync_now->setEnabled(enabled && !busy && !sync_now_watcher.isRunning());
+    save_sync_now->setEnabled(enabled && !busy && !checking && !sync_now_watcher.isRunning());
     UpdateLastSyncText();
     if (busy && google_sign_in_stop) {
         google_badge->SetState(Spotlight::SyncBadge::State::Busy);
@@ -396,6 +483,20 @@ void ConfigureFilesystem::OnGoogleSignInClicked() {
                            stop = google_sign_in_stop->get_token()] {
             return SaveSync::GoogleDrive::SignIn(client_id, client_secret, open_url, stop);
         }));
+    UpdateSaveSyncControls();
+}
+
+void ConfigureFilesystem::OnWebDavTestClicked() {
+    if (webdav_watcher.isRunning()) {
+        return;
+    }
+    // Store a typed password first, so the check and later syncs use the same one.
+    ApplySaveSyncSettings();
+    const auto url = webdav_url->text().trimmed().toStdString();
+    const auto user = webdav_user->text().trimmed().toStdString();
+    webdav_result.reset();
+    webdav_watcher.setFuture(
+        QtConcurrent::run([url, user] { return SaveSync::WebDav::TestConnection(url, user); }));
     UpdateSaveSyncControls();
 }
 

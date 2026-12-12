@@ -1,7 +1,9 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <random>
@@ -281,4 +283,78 @@ TEST_CASE("Save sync of every game finds old saves and leaves the running game a
     SaveSync::SetRunningTitle(0);
     REQUIRE(SaveSync::SyncAll(store, mac.user).needs_choice == 2);
     REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1");
+}
+
+TEST_CASE("Save sync takes WebDAV addresses that keep the password safe", "[frontend_common]") {
+    using SaveSync::WebDav::ParseAddress;
+    std::string error;
+
+    auto address = ParseAddress(" https://cloud.example.com/remote.php/dav/files/Kim Lee ", error);
+    REQUIRE(address.has_value());
+    REQUIRE(address->origin == "https://cloud.example.com");
+    REQUIRE(address->host == "cloud.example.com");
+    REQUIRE(address->path == "/remote.php/dav/files/Kim%20Lee/");
+
+    address = ParseAddress("HTTPS://nas.example.com:5006", error);
+    REQUIRE(address.has_value());
+    REQUIRE(address->origin == "https://nas.example.com:5006");
+    REQUIRE(address->path == "/");
+
+    // Already-escaped paths are kept as typed.
+    address = ParseAddress("https://dav.example.com/files/a%20b/?x=1", error);
+    REQUIRE(address.has_value());
+    REQUIRE(address->path == "/files/a%20b/");
+
+    // Plain http only for a server on this network.
+    for (const auto* local : {"http://192.168.1.20:5005/home", "http://10.0.0.2/",
+                              "http://172.20.1.1/", "http://localhost:8080/",
+                              "http://diskstation:5005/", "http://nas.local/",
+                              "http://[fd12::5]:8080/", "http://127.0.0.1/"}) {
+        INFO(local);
+        REQUIRE(ParseAddress(local, error).has_value());
+    }
+    for (const auto* bad : {"http://cloud.example.com/", "http://8.8.8.8/", "http://172.32.0.1/",
+                            "ftp://nas.local/", "nas.local/dav", "https://user:pw@host/",
+                            "https://", "https://host:99999/", "https://host/a/%2E%2E/b"}) {
+        INFO(bad);
+        error.clear();
+        REQUIRE_FALSE(ParseAddress(bad, error).has_value());
+        REQUIRE_FALSE(error.empty());
+    }
+}
+
+// Runs against a real server only when one is named, for example:
+//   LICHII_WEBDAV_TEST_URL=http://127.0.0.1:8765/dav tests "[webdav]"
+TEST_CASE("Save sync moves a save between devices through a WebDAV server", "[.][webdav]") {
+    using SaveSync::Choice;
+    using SaveSync::Outcome;
+    const char* url = std::getenv("LICHII_WEBDAV_TEST_URL");
+    if (url == nullptr) {
+        SKIP("LICHII_WEBDAV_TEST_URL is not set");
+    }
+    std::string error;
+    const auto address = SaveSync::WebDav::ParseAddress(url, error);
+    REQUIRE(address.has_value());
+    const char* user = std::getenv("LICHII_WEBDAV_TEST_USER");
+    const char* password = std::getenv("LICHII_WEBDAV_TEST_PASSWORD");
+    SaveSync::WebDavStore store{address->origin, address->path, user ? user : "",
+                                password ? password : ""};
+    Sandbox sandbox;
+    const Device pc{sandbox.root / "pc"};
+    const Device mac{sandbox.root / "mac"};
+    const auto now = fs::file_time_type::clock::now();
+
+    WriteText(pc.AccountSave() / "save.dat", "pc-1", now - std::chrono::minutes{5});
+    WriteText(pc.AccountSave() / "sub dir" / "slot 2.dat", "slot", now - std::chrono::minutes{5});
+    REQUIRE(pc.Sync(store).outcome == Outcome::Uploaded);
+    REQUIRE(pc.Sync(store).outcome == Outcome::UpToDate);
+
+    std::vector<u64> titles;
+    REQUIRE(store.List(titles).ok);
+    REQUIRE(std::find(titles.begin(), titles.end(), TitleId) != titles.end());
+
+    REQUIRE(mac.Sync(store).outcome == Outcome::NeedsChoice);
+    REQUIRE(mac.Sync(store, Choice::UseRemote).outcome == Outcome::Downloaded);
+    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-1");
+    REQUIRE(ReadText(mac.AccountSave() / "sub dir" / "slot 2.dat") == "slot");
 }
