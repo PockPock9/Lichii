@@ -11,6 +11,7 @@
 #include "common/common_types.h"
 #include "video_core/buffer_cache/command_arena.h"
 #include "video_core/gpu_split.h"
+#include "video_core/renderer_vulkan/vertex_bind_tracker.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -53,9 +54,49 @@ public:
     void BindTransformFeedback(u32 first, std::span<const VkBuffer> buffers,
                                std::span<const u64> offsets, std::span<const u64> sizes);
 
+    /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers a draw's vertex input reads. When it plays,
+    /// those not bound in the current command buffer are logged with the draw's pipeline.
+    struct VertexReads {
+        u64 pipeline;
+        u64 vertex;
+        u64 fragment;
+        u32 reads;
+        u32 enabled;
+        u32 disabled;
+    };
+    [[nodiscard]] static bool ChecksVertexReads() noexcept;
+    void CheckVertexReads(const VertexReads& reads);
+
     /// The stamp of what is recorded now (buffer usage, the buffer staging pool).
-    [[nodiscard]] u64 Now() const noexcept;
+    [[nodiscard]] u64 Now() const noexcept {
+        if (enabled) [[likely]] {
+            return clock.Now();
+        }
+        return NowSlow();
+    }
     [[nodiscard]] bool IsFree(u64 stamp) const noexcept;
+    /// Returns cached mapped cursor when fresh, or ~0ULL to force a slow check/refresh.
+    [[nodiscard]] u64 MappedFast(u64 now) const noexcept {
+        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
+            return back_mapped_cache;
+        }
+        return ~u64{0};
+    }
+    /// Returns cached GPU completed tick (valid after MappedFast != ~0ULL or IsFreeFast).
+    [[nodiscard]] u64 GpuTickFast() const noexcept {
+        return back_gpu_tick_cache;
+    }
+    /// Conservative fast check for buffer usage tracking on the buffer cache's owner:
+    /// caches the cross-core mapped cursor and known GPU tick every few stamps.
+    [[nodiscard]] bool IsFreeFast(u64 stamp, u64 now) const noexcept {
+        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
+            if (stamp > back_mapped_cache) [[likely]] {
+                return false;
+            }
+            return clock.TickAt(stamp, back_mapped_cache) <= back_gpu_tick_cache;
+        }
+        return IsFreeFastSlow(stamp, now);
+    }
     /// The tick a stamp went in, or a later one; nullopt while it is not mapped.
     [[nodiscard]] std::optional<u64> TickOf(u64 stamp) const noexcept;
     /// With the arena on, the buffer staging pool's clock; null otherwise.
@@ -88,7 +129,11 @@ public:
         return stamp;
     }
     /// GPURender: plays what the back collected for a draw, stamped `stamp`.
-    void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp);
+    /// When `ensure_vertex_mask` is non-zero, any enabled vertex buffer binding not yet bound in
+    /// the current Vulkan command buffer epoch is rebound from GPURender's shadow cache.
+    void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
+                       u32 ensure_vertex_mask = 0);
+    void RebindVerticesIfNewCommandBuffer(u32 enabled_mask);
     /// Once a frame: frees the stamp of commands that ran without the arena.
     void TickFrame();
 
@@ -149,6 +194,7 @@ private:
         BindVertex,
         BindVertices,
         BindTransformFeedback,
+        CheckVertexReads,
     };
     struct OutsideBody {
         std::source_location location;
@@ -221,8 +267,11 @@ private:
     void Exec(const BindVertexBody& body, std::span<const u8>);
     void Exec(const BindVerticesBody& body, std::span<const VertexBinding> bindings);
     void Exec(const BindFeedbackBody& body, std::span<const VertexBinding> bindings);
+    void Exec(const VertexReads& body, std::span<const u8>);
+    void NoteVerticesBound(u32 first, size_t count);
 
-    void PlayRecords(const VideoCommon::CommandArena& commands);
+    void PlayRecords(const VideoCommon::CommandArena& commands,
+                     std::optional<VertexReads>* deferred_vertex_reads = nullptr);
 
     static inline thread_local BufferArena* pending{};
     static inline thread_local VideoCommon::CommandArena* collecting{};
@@ -233,12 +282,18 @@ private:
     static inline std::atomic<bool> checks_records{};
     static inline thread_local bool playing{};
 
+    [[nodiscard]] u64 NowSlow() const noexcept;
+    [[nodiscard]] bool IsFreeFastSlow(u64 stamp, u64 now) const noexcept;
+
     const Device& device;
     Scheduler& scheduler;
     const bool enabled;
     VideoCommon::CommandArena queued;
     VideoCommon::CommandArena play;
     VideoCommon::ArenaClock clock;
+    mutable u64 back_clock_stamp{};
+    mutable u64 back_mapped_cache{};
+    mutable u64 back_gpu_tick_cache{};
 
     /// The index buffer bound last, at scheduler recording epoch bound_index_epoch (PR #161).
     VkBuffer bound_index_buffer = VK_NULL_HANDLE;
@@ -246,6 +301,28 @@ private:
     VkIndexType bound_index_type = VK_INDEX_TYPE_UINT32;
     u64 bound_index_epoch = 0;
     bool bound_index_valid = false;
+
+    /// Per-slot vertex buffers bound last, keyed by scheduler recording epoch, so unlent draws
+    /// avoid dirtying all vertex bindings on every draw and skip redundant binds in the same epoch.
+    struct BoundVertexState {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        VkDeviceSize stride = 0;
+        u64 epoch = 0;
+        bool extended = false;
+        bool valid = false;
+    };
+    std::array<BoundVertexState, 32> bound_vertices{};
+    u64 last_vertex_epoch = 0;
+    u32 bound_in_epoch_mask = 0;
+
+    /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers bound in the current command buffer, and
+    /// what the check found.
+    VertexBindTracker vertex_binds;
+    u64 vertex_checks{};
+    u64 vertex_misses{};
+    u64 vertex_unbound{};
 
     u64 plays{};
     u64 played_records{};

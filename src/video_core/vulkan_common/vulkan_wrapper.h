@@ -222,6 +222,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdBlitImage vkCmdBlitImage{};
     PFN_vkCmdClearAttachments vkCmdClearAttachments{};
     PFN_vkCmdClearColorImage vkCmdClearColorImage{};
+    PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage{};
     PFN_vkCmdCopyBuffer vkCmdCopyBuffer{};
     PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage{};
     PFN_vkCmdCopyImage vkCmdCopyImage{};
@@ -243,6 +244,7 @@ struct DeviceDispatch : InstanceDispatch {
     PFN_vkCmdEndRenderPass vkCmdEndRenderPass{};
     PFN_vkCmdEndTransformFeedbackEXT vkCmdEndTransformFeedbackEXT{};
     PFN_vkCmdFillBuffer vkCmdFillBuffer{};
+    PFN_vkCmdUpdateBuffer vkCmdUpdateBuffer{};
     PFN_vkCmdPipelineBarrier vkCmdPipelineBarrier{};
     PFN_vkCmdPipelineBarrier2 vkCmdPipelineBarrier2{};
     PFN_vkCmdPushConstants vkCmdPushConstants{};
@@ -715,9 +717,14 @@ public:
 
     Image(Image&& rhs) noexcept
         : handle{std::exchange(rhs.handle, VkImage{})}, usage{rhs.usage}, owner{rhs.owner},
-          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld} {}
+          allocator{rhs.allocator}, allocation{rhs.allocation}, dld{rhs.dld},
+          cached_memory_block{rhs.cached_memory_block},
+          cached_memory_block_valid{std::exchange(rhs.cached_memory_block_valid, false)} {}
 
     Image& operator=(Image&& rhs) noexcept {
+        if (this == &rhs) {
+            return *this;
+        }
         Release();
         handle = std::exchange(rhs.handle, VkImage{});
         usage = rhs.usage;
@@ -725,6 +732,8 @@ public:
         allocator = rhs.allocator;
         allocation = rhs.allocation;
         dld = rhs.dld;
+        cached_memory_block = rhs.cached_memory_block;
+        cached_memory_block_valid = std::exchange(rhs.cached_memory_block_valid, false);
         return *this;
     }
 
@@ -739,6 +748,7 @@ public:
     void reset() noexcept {
         Release();
         handle = VkImage{};
+        cached_memory_block_valid = false;
     }
 
     explicit operator bool() const noexcept {
@@ -769,6 +779,8 @@ private:
     VmaAllocator allocator = nullptr;
     VmaAllocation allocation = nullptr;
     const DeviceDispatch* dld = nullptr;
+    mutable MemoryBlock cached_memory_block{};
+    mutable bool cached_memory_block_valid{false};
 };
 
 struct MemoryLocation {
@@ -974,6 +986,10 @@ class DescriptorPool : public Handle<VkDescriptorPool, VkDevice, DeviceDispatch>
 
 public:
     DescriptorSets Allocate(const VkDescriptorSetAllocateInfo& ai) const;
+
+    void Free(VkDescriptorSet set) const {
+        Check(vk::Free(owner, handle, set, *dld));
+    }
 
     /// Set object name.
     void SetObjectNameEXT(const char* name) const;
@@ -1419,6 +1435,12 @@ public:
         dld->vkCmdClearColorImage(handle, image, layout, &color, ranges.size(), ranges.data());
     }
 
+    void ClearDepthStencilImage(VkImage image, VkImageLayout layout, VkClearDepthStencilValue value,
+                                Span<VkImageSubresourceRange> ranges) {
+        dld->vkCmdClearDepthStencilImage(handle, image, layout, &value, ranges.size(),
+                                         ranges.data());
+    }
+
     void BlitImage(VkImage src_image, VkImageLayout src_layout, VkImage dst_image,
                    VkImageLayout dst_layout, Span<VkImageBlit> regions,
                    VkFilter filter) const noexcept {
@@ -1584,6 +1606,11 @@ public:
     void FillBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize size,
                     u32 data) const noexcept {
         dld->vkCmdFillBuffer(handle, dst_buffer, dst_offset, size, data);
+    }
+
+    void UpdateBuffer(VkBuffer dst_buffer, VkDeviceSize dst_offset, VkDeviceSize data_size,
+                      const void* data) const noexcept {
+        dld->vkCmdUpdateBuffer(handle, dst_buffer, dst_offset, data_size, data);
     }
 
     void PushConstants(VkPipelineLayout layout, VkShaderStageFlags flags, u32 offset, u32 size,

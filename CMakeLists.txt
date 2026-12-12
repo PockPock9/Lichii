@@ -21,6 +21,15 @@ include(DefaultConfig)
 include(UseLTO)
 include(FasterLinker)
 include(UseCcache)
+# ccache marks any clang-cl invocation containing /clang:<arg> uncacheable,
+# forcing bundled SDL3 (266 files) and zstd (37 files) to recompile on every
+# build solely for warning/doc flags. Pre-disable those warning-only probes
+# when ccache + clang-cl are active so 100% of calls stay cacheable.
+if (USE_CCACHE AND MSVC AND CMAKE_C_COMPILER_ID MATCHES "Clang")
+    set(HAVE_CLANG_COMMENT_BLOCK_COMMANDS FALSE CACHE INTERNAL "Avoid SDL3 /clang: flag unsupported by ccache" FORCE)
+    set(C_FLAG_CLANG_WALL FALSE CACHE INTERNAL "Avoid zstd /clang:-Wall unsupported by ccache" FORCE)
+    set(CXX_FLAG_CLANG_WALL FALSE CACHE INTERNAL "Avoid zstd /clang:-Wall unsupported by ccache" FORCE)
+endif()
 include(CMakeDependentOption)
 include(CTest)
 include(CPMUtil)
@@ -75,7 +84,7 @@ endif()
 option(ENABLE_QT "Enable the Qt frontend" ON)
 option(ENABLE_QT_TRANSLATION "Enable translations for the Qt frontend" OFF)
 option(ENABLE_UPDATE_CHECKER "Enable update checker (for Qt and Android)" OFF)
-set(LICHII_BUILD_TAG "" CACHE STRING "Published build-N release tag; empty for local builds")
+set(LICHII_BUILD_TAG "" CACHE STRING "Published build-N release tag, or nightly for the nightly channel; empty for local builds")
 set(LICHII_BUILD_PLATFORM "" CACHE STRING "Release asset platform and variant, such as linux-x86_64-pgo")
 cmake_dependent_option(LICHII_USE_QT_MULTIMEDIA "Use QtMultimedia for Camera"  OFF "NOT LICHII_USE_BUNDLED_QT" OFF)
 cmake_dependent_option(LICHII_USE_QT_WEB_ENGINE "Use QtWebEngine for web applet implementation" OFF "NOT LICHII_USE_BUNDLED_QT" OFF)
@@ -696,6 +705,21 @@ if (ENABLE_QT)
 
     # QuaZip
     AddJsonPackage(quazip)
+
+    # libarchive with a bundled liblzma reads the RAR and 7z mods the Mod Store installs
+    AddJsonPackage(xz)
+    if (NOT TARGET LibLZMA::LibLZMA)
+        add_library(LibLZMA::LibLZMA INTERFACE IMPORTED)
+        set_target_properties(LibLZMA::LibLZMA PROPERTIES INTERFACE_LINK_LIBRARIES liblzma)
+    endif()
+    set(LIBLZMA_INCLUDE_DIR "${xz_SOURCE_DIR}/src/liblzma/api" CACHE PATH "" FORCE)
+    set(LIBLZMA_LIBRARY liblzma CACHE STRING "" FORCE)
+    set(LIBLZMA_HAS_AUTO_DECODER ON CACHE INTERNAL "")
+    set(LIBLZMA_HAS_EASY_ENCODER ON CACHE INTERNAL "")
+    set(LIBLZMA_HAS_LZMA_PRESET ON CACHE INTERNAL "")
+    AddJsonPackage(libarchive)
+    target_compile_definitions(archive_static INTERFACE LIBARCHIVE_STATIC)
+    add_library(LibArchive::LibArchive ALIAS archive_static)
 endif()
 
 if (NOT LICHII_STATIC_ROOM AND NOT (LICHII_USE_BUNDLED_FFMPEG OR LICHII_USE_EXTERNAL_FFMPEG))

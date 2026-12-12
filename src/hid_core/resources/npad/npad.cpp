@@ -21,6 +21,8 @@
 #include "hid_core/hid_result.h"
 #include "hid_core/hid_util.h"
 #include "hid_core/resources/applet_resource.h"
+#include "hid_core/resources/mouse/jcms.h"
+#include "hid_core/resources/mouse/nmouse.h"
 #include "hid_core/resources/npad/npad.h"
 #include "hid_core/resources/npad/npad_vibration.h"
 #include "hid_core/resources/shared_memory_format.h"
@@ -63,6 +65,7 @@ NPad::NPad(Core::HID::HIDCore& hid_core_, KernelHelpers::ServiceContext& service
 }
 
 NPad::~NPad() {
+    hid_core.SetJoycon2GuestMouseActive(false);
     for (std::size_t aruid = 0; aruid < AruidIndexMax; ++aruid) {
         for (std::size_t i = 0; i < controller_data[aruid].size(); ++i) {
             if (auto& controller = controller_data[aruid][i]; controller.device && controller.callback_key) {
@@ -502,10 +505,12 @@ void NPad::RequestPadStateUpdate(Kernel::KernelCore& kernel, u64 aruid, Core::HI
 
 void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& core_timing) {
     if (ref_counter == 0) {
+        hid_core.SetJoycon2GuestMouseActive(false);
         return;
     }
 
     std::scoped_lock lock{*applet_resource_holder.shared_mutex};
+    bool guest_mouse_active = false;
     for (std::size_t aruid_index = 0; aruid_index < AruidIndexMax; ++aruid_index) {
         const auto* data = applet_resource_holder.applet_resource->GetAruidDataByIndex(aruid_index);
 
@@ -519,6 +524,28 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
             continue;
         }
 
+        using Core::HID::NpadButton;
+        NpadButton mouse_buttons = NpadButton::None;
+        if (nmouse || jcms) {
+            const auto& p1 = controller_data[aruid_index][0];
+            const auto& p1_state = data->shared_memory_format->npad.npad_entry[0].internal_state;
+            const bool pair_active =
+                data->flag.enable_pad_input && p1.is_active && p1.device->IsConnected() &&
+                True(p1_state.style_tag.raw & Core::HID::NpadStyleSet::JoyDual2);
+            if (nmouse) {
+                if (const auto buttons = nmouse->Update(aruid, pair_active)) {
+                    guest_mouse_active = true;
+                    mouse_buttons |= *buttons;
+                }
+            }
+            if (jcms) {
+                const auto [width, height] = nmouse ? nmouse->GetRange(aruid) : std::pair<s32, s32>{};
+                if (const auto buttons = jcms->Update(aruid, pair_active, width, height)) {
+                    guest_mouse_active = true;
+                    mouse_buttons |= *buttons;
+                }
+            }
+        }
         for (std::size_t i = 0; i < controller_data[aruid_index].size(); ++i) {
             auto& controller = controller_data[aruid_index][i];
             controller.shared_memory = &data->shared_memory_format->npad.npad_entry[i].internal_state;
@@ -547,6 +574,9 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
             auto& pad_state = controller.npad_pad_state;
             auto& libnx_state = controller.npad_libnx_state;
             auto& trigger_state = controller.npad_trigger_state;
+            if (i == 0 && controller_type == Core::HID::NpadStyleIndex::JoyconDual) {
+                pad_state.npad_buttons.raw |= mouse_buttons;
+            }
 
             // LibNX exclusively uses this section, so we always update it since LibNX doesn't
             // activate any controllers.
@@ -663,12 +693,15 @@ void NPad::OnUpdate(Kernel::KernelCore& kernel, const Core::Timing::CoreTiming& 
             press_state |= static_cast<u64>(pad_state.npad_buttons.raw);
         }
     }
+    hid_core.SetJoycon2GuestMouseActive(guest_mouse_active);
 }
 
 Result NPad::SetSupportedNpadStyleSet(Kernel::KernelCore& kernel, u64 aruid, Core::HID::NpadStyleSet supported_style_set) {
     std::scoped_lock lock{mutex};
     const Result result = npad_resource.SetSupportedNpadStyleSet(aruid, supported_style_set);
     if (result.IsSuccess()) {
+        std::erase(style_set_aruids, aruid);
+        style_set_aruids.push_back(aruid);
         hid_core.SetSupportedStyleTag({supported_style_set});
         OnUpdate(kernel, {});
     }
@@ -1188,17 +1221,39 @@ void NPad::UnregisterAppletResourceUserId(u64 aruid) {
     npad_resource.UnregisterAppletResourceUserId(aruid);
 }
 
+void NPad::ReleaseSupportedNpadStyleSet(u64 aruid) {
+    std::scoped_lock lock{mutex};
+    const bool applied = !style_set_aruids.empty() && style_set_aruids.back() == aruid;
+    std::erase(style_set_aruids, aruid);
+    if (!applied || style_set_aruids.empty()) {
+        return;
+    }
+    Core::HID::NpadStyleSet style_set{};
+    Result result{ResultSuccess};
+    {
+        // Not held across SetSupportedStyleTag: its controller callbacks take the shared lock.
+        std::scoped_lock shared_lock{*applet_resource_holder.shared_mutex};
+        result = npad_resource.GetSupportedNpadStyleSet(style_set, style_set_aruids.back());
+    }
+    if (result.IsSuccess()) {
+        hid_core.SetSupportedStyleTag({style_set});
+    }
+}
+
 void NPad::SetNpadExternals(std::shared_ptr<AppletResource> resource,
                             std::recursive_mutex* shared_mutex,
                             std::shared_ptr<HandheldConfig> handheld_config,
                             Kernel::KEvent* input_event, std::mutex* input_mutex,
-                            std::shared_ptr<Service::Set::ISystemSettingsServer> settings) {
+                            std::shared_ptr<Service::Set::ISystemSettingsServer> settings,
+                            std::shared_ptr<Nmouse> nmouse_, std::shared_ptr<Jcms> jcms_) {
     applet_resource_holder.applet_resource = resource;
     applet_resource_holder.shared_mutex = shared_mutex;
     applet_resource_holder.shared_npad_resource = &npad_resource;
     applet_resource_holder.handheld_config = handheld_config;
     applet_resource_holder.input_event = input_event;
     applet_resource_holder.input_mutex = input_mutex;
+    nmouse = std::move(nmouse_);
+    jcms = std::move(jcms_);
 
     vibration_handler.SetSettingsService(settings);
 

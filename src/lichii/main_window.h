@@ -281,6 +281,8 @@ private:
 
     void SetDefaultUIGeometry();
     void RestoreUIState();
+    /// Checks the window and view actions as UISettings says and applies them.
+    void SyncUIActions();
 
     void ConnectWidgetEvents();
     void ConnectMenuEvents();
@@ -336,7 +338,6 @@ private:
     bool ConfirmChangeGame();
     bool ConfirmForceLockedExit();
     void RequestGameExit();
-    void changeEvent(QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -397,6 +398,7 @@ private slots:
     void OnMenuLoadFolder();
     void IncrementInstallProgress();
     void OnMenuInstallToNAND();
+    void InstallFilesToNAND(u64 program_id);
     void OnMenuRecentFile();
     void OnConfigure();
     void OnConfigureTas();
@@ -429,6 +431,11 @@ private slots:
     void OnApplyRecommendedSettings();
     void OnRestorePreviousSettings();
     void OnDataDialog();
+    void OnExportSettings();
+    void OnImportSettings();
+    void OnUndoSettingsImport();
+    /// Writes the settings files with replace and loads them again in the running launcher.
+    bool ReplaceSettingsFiles(const std::function<bool()>& replace);
     void OnFocusLibrarySearch();
     void OnToggleStatusBar();
     void OnTogglePerfOverlay();
@@ -480,13 +487,16 @@ private slots:
     // A manual check reports every outcome and ignores the skipped release and remind-later time.
     void CheckForUpdates(bool manual);
     void OnEmulatorUpdateAvailable();
+    // Sets an unset update channel to the running build's own; returns whether it did.
+    bool ResolveUpdateChannel();
+    static UpdateChecker::Channel SelectedUpdateChannel();
 #endif
     void KeepNextendoSessionAlive();
     // When a game boots with online play on: says why nextendo.network refuses it, if it does.
     void CheckNextendoOnlineStatus();
     // When a game boots with online play on: says when the signed game catalogue doesn't accept
     // its version.
-    void CheckNextendoGameVersion(u64 title_id, std::string version);
+    void CheckNextendoGameVersion(u64 title_id, std::optional<std::string> foreground_version);
     // While a game runs: refreshes the friend list the friend service reads and sends presence.
     void UpdateNextendoSocial();
     // Pulls the Nextendo nickname and picture into the current user. Not while a game runs, as
@@ -599,6 +609,7 @@ private:
     QFutureWatcher<UpdateChecker::CheckResult> update_watcher;
     bool update_check_running{};
     bool update_check_manual{};
+    UpdateChecker::Channel update_check_channel{};
 #endif
 
     MultiplayerState* multiplayer_state = nullptr;
@@ -704,6 +715,8 @@ private:
     // The path to the game currently running
     QString current_game_path;
     QString current_game_title;
+    QString current_game_version;
+    u64 booted_program_id{};
     // Whether a user was set on the command line (skips UserSelector if it's forced to show up)
     bool user_flag_cmd_line = false;
 
@@ -715,17 +728,12 @@ private:
     QTimer mouse_hide_timer;
     QTimer update_input_timer;
 
-    QString startup_icon_theme;
-
     QActionGroup* game_size_actions;
 
     // Debugger panes
     ControllerDialog* controller_dialog = nullptr;
 
     QAction* actions_recent_files[max_recent_files_item];
-
-    // stores default icon theme search paths for the platform
-    QStringList default_theme_paths;
 
     HotkeyRegistry hotkey_registry;
 

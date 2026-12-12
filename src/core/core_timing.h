@@ -101,6 +101,10 @@ public:
     void ScheduleEvent(std::chrono::nanoseconds ns_into_future,
                        const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
 
+    /// Atomically replaces any pending occurrence of `event_type` with a new one-shot deadline.
+    void RescheduleEvent(std::chrono::nanoseconds ns_into_future,
+                         const std::shared_ptr<EventType>& event_type, bool absolute_time = false);
+
     /// Schedules an event which will automatically re-schedule itself with the given time, until
     /// unscheduled
     void ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
@@ -123,6 +127,9 @@ public:
 
     /// Returns the current CNTPCT tick value.
     u64 GetClockTicks() const;
+
+    /// Returns the CNTPCT tick value `ahead` from now, scaled as GetClockTicks scales it.
+    u64 GetClockTicksIn(std::chrono::nanoseconds ahead) const;
 
 #if defined(ARCHITECTURE_x86_64)
     void ConfigureInlineCntpct(bool supported);

@@ -471,6 +471,10 @@ struct HalfIR {
             return fp(std::ceil(f(0)));
         case IR::Opcode::FPTrunc32:
             return fp(std::trunc(f(0)));
+        case IR::Opcode::FPFloor16:
+            return half_fp(std::floor(f(0)));
+        case IR::Opcode::FPCeil16:
+            return half_fp(std::ceil(f(0)));
         case IR::Opcode::FPTrunc16:
             return half_fp(std::trunc(f(0)));
         case IR::Opcode::FPRoundEven16: {
@@ -1381,7 +1385,10 @@ TEST_CASE("Fast Fusion scoped load marks production IR coherent without changing
 
 TEST_CASE("Fast Fusion captured half rounds preserve special values and clear the upper half",
           "[video_core][ampere][fast_fusion_logged]") {
-    for (const auto instruction : {CapturedHalfTrunc, CapturedHalfRound}) {
+    constexpr Instruction CapturedHalfFloorF16{{0x000e7307, 0x00000006, 0x00104800, 0x001e3000}};
+    constexpr Instruction CapturedHalfCeilF16{{0x000e7307, 0x00000006, 0x00108800, 0x001e3000}};
+    for (const auto instruction :
+         {CapturedHalfTrunc, CapturedHalfRound, CapturedHalfFloorF16, CapturedHalfCeilF16}) {
         DYNAMIC_SECTION("mode " << instruction.words[2]) {
             for (const bool high : {false, true}) {
                 auto selected = instruction;
@@ -1402,9 +1409,11 @@ TEST_CASE("Fast Fusion captured half rounds preserve special values and clear th
                         else
                             CHECK(output == half);
                     } else {
-                        const f64 expected = instruction.words[2] == 0x0010c800
-                                                 ? std::trunc(HalfValue(u16(half)))
-                                                 : f64(s32(RoundedHalfInteger(u16(half))));
+                        const f64 input = HalfValue(u16(half));
+                        const f64 expected = instruction.words[2] == 0x0010c800   ? std::trunc(input)
+                                             : instruction.words[2] == 0x00104800 ? std::floor(input)
+                                             : instruction.words[2] == 0x00108800 ? std::ceil(input)
+                                                                                  : f64(s32(RoundedHalfInteger(u16(half))));
                         CHECK(HalfValue(u16(output)) == expected);
                         CHECK((output & 0x8000) == (half & 0x8000));
                     }
@@ -1903,7 +1912,8 @@ TEST_CASE("Fast Fusion logged opcode support keeps nearby unsupported modes reje
     reject(CapturedIntegerHalf, 14);
     reject(CapturedFloatUp, 15);
     for (const auto instruction : {CapturedHalfTrunc, CapturedHalfRound}) {
-        reject(instruction, 14);
+        reject(instruction, 13);
+        reject(instruction, 16);
         auto modified = instruction;
         modified.words[1] |= 1U << 29;
         CHECK_FALSE(LowerToMaxwell(std::array{modified, Exit}));
@@ -1948,9 +1958,12 @@ TEST_CASE("Fast Fusion logged opcode support keeps nearby unsupported modes reje
          {CapturedCarry, CapturedTwoCarries, CapturedExtendedCarry, CapturedExtendedTwoCarries}) {
         for (u32 bit : {8U, 9U, 11U, 12U})
             reject(instruction, bit);
+        // A UPn guard is taken by the carry-in forms only (their carries are saved apart from it);
+        // the carry-out forms still reject it.
         auto guarded = instruction;
         guarded.words[0] &= ~0xf000U;
-        CHECK_FALSE(LowerToMaxwell(std::array{guarded, Exit}));
+        const bool carry_in = instruction.Bits(74, 1) != 0;
+        CHECK(static_cast<bool>(LowerToMaxwell(std::array{guarded, Exit})) == carry_in);
         auto modified = instruction;
         modified.words[1] |= 1U << 31;
         CHECK_FALSE(LowerToMaxwell(std::array{modified, Exit}));

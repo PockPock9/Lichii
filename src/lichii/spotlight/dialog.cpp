@@ -10,6 +10,7 @@
 #include <QDialogButtonBox>
 #include <QEvent>
 #include <QGridLayout>
+#include <QGuiApplication>
 #include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -28,6 +29,7 @@
 #include "lichii/spotlight/widgets.h"
 
 #ifdef _WIN32
+#include <QAbstractNativeEventFilter>
 #include <QOperatingSystemVersion>
 #include <qt_windows.h>
 #endif
@@ -229,12 +231,50 @@ protected:
         case QEvent::Paint:
             Paint();
             return false;
-        case QEvent::MouseButtonPress:
-            if (static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton &&
-                dialog->windowHandle()) {
-                keep_position = true;
-                dialog->windowHandle()->startSystemMove();
+        case QEvent::MouseButtonPress: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (mouse->button() == Qt::LeftButton && dialog->windowHandle()) {
+                drag_origin = mouse->position().toPoint();
+                drag_pending = true;
+                manual_drag = false;
                 return true;
+            }
+            return false;
+        }
+        case QEvent::MouseMove: {
+            const auto* mouse = static_cast<QMouseEvent*>(event);
+            if (manual_drag) {
+                if (mouse->buttons() & Qt::LeftButton) {
+                    dialog->move(mouse->globalPosition().toPoint() - manual_drag_offset);
+                    return true;
+                }
+                manual_drag = false;
+            }
+            if (drag_pending && (mouse->buttons() & Qt::LeftButton) &&
+                (mouse->position().toPoint() - drag_origin).manhattanLength() >=
+                    QApplication::startDragDistance()) {
+                drag_pending = false;
+                keep_position = true;
+                if (dialog->windowHandle()->startSystemMove()) {
+                    return true;
+                }
+                const QString platform = QGuiApplication::platformName();
+                const bool is_wayland = platform == QStringLiteral("wayland") ||
+                                        platform == QStringLiteral("wayland-egl");
+                if (!is_wayland && !dialog->isMaximized() && !dialog->isFullScreen()) {
+                    manual_drag = true;
+                    manual_drag_offset =
+                        mouse->globalPosition().toPoint() - dialog->frameGeometry().topLeft();
+                    return true;
+                }
+                return true;
+            }
+            return false;
+        }
+        case QEvent::MouseButtonRelease:
+            if (static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton) {
+                drag_pending = false;
+                manual_drag = false;
             }
             return false;
         default:
@@ -718,6 +758,10 @@ private:
     bool shown = false;
     bool fitting = false;
     bool keep_position = false;
+    QPoint drag_origin;
+    QPoint manual_drag_offset;
+    bool drag_pending = false;
+    bool manual_drag = false;
 };
 
 // Masks a window to a rounded rectangle. A mask has hard edges, so the corner is one pixel smaller
@@ -758,12 +802,35 @@ private:
 // square. A per-pixel translucent window would smooth the edge, but the main window hosts the
 // game's Vulkan surface and would repaint through UpdateLayeredWindow, so this sets a window
 // region, in window coordinates, which also holds for the main window's native frame. A region has
-// hard edges; FrameEdges' antialiased outline runs along it.
-class NativeWindowCorners final : public QObject {
+// hard edges; FrameEdges' antialiased outline runs along it. The region follows the native window
+// rect, which changes without a Qt resize when the caption is removed after creation or when a
+// maximized window is restored.
+class NativeWindowCorners final : public QObject, public QAbstractNativeEventFilter {
 public:
     explicit NativeWindowCorners(QWidget* window_) : QObject(window_), window(window_) {
         window->installEventFilter(this);
+        qApp->installNativeEventFilter(this);
         Update();
+    }
+
+    ~NativeWindowCorners() override {
+        qApp->removeNativeEventFilter(this);
+    }
+
+    bool nativeEventFilter(const QByteArray& event_type, void* message, qintptr*) override {
+        if (event_type != QByteArrayLiteral("windows_generic_MSG")) {
+            return false;
+        }
+        const auto& msg = *static_cast<const MSG*>(message);
+        if (msg.message != WM_WINDOWPOSCHANGED || msg.hwnd == nullptr ||
+            msg.hwnd != reinterpret_cast<HWND>(window->internalWinId())) {
+            return false;
+        }
+        const auto flags = reinterpret_cast<const WINDOWPOS*>(msg.lParam)->flags;
+        if (!(flags & SWP_NOSIZE) || (flags & (SWP_FRAMECHANGED | SWP_SHOWWINDOW))) {
+            Update();
+        }
+        return false;
     }
 
 protected:
@@ -805,7 +872,7 @@ private:
     void Update() {
         const auto hwnd = reinterpret_cast<HWND>(window->internalWinId());
         RECT bounds{};
-        if (hwnd == nullptr || IsIconic(hwnd) || !GetWindowRect(hwnd, &bounds)) {
+        if (updating || hwnd == nullptr || IsIconic(hwnd) || !GetWindowRect(hwnd, &bounds)) {
             return;
         }
         const bool square = IsZoomed(hwnd) || window->isFullScreen() ||
@@ -826,8 +893,12 @@ private:
         if (!square && region == nullptr) {
             return;
         }
-        // The system owns the region once it is set.
-        if (!SetWindowRgn(hwnd, region, TRUE)) {
+        // The system owns the region once it is set. Setting it repositions the window, which
+        // comes back here through WM_WINDOWPOSCHANGED.
+        updating = true;
+        const bool set = SetWindowRgn(hwnd, region, TRUE);
+        updating = false;
+        if (!set) {
             if (region != nullptr) {
                 DeleteObject(region);
             }
@@ -843,6 +914,7 @@ private:
     HWND shaped_window = nullptr;
     QSize shaped_size;
     int shaped_diameter = -1;
+    bool updating = false;
 };
 #endif
 

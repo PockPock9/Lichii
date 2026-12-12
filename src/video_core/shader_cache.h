@@ -20,6 +20,7 @@
 #include "common/common_types.h"
 #include <ranges>
 #include "video_core/control/channel_state_cache.h"
+#include "video_core/dirty_flags.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/shader_environment.h"
@@ -149,6 +150,13 @@ protected:
     std::array<const ShaderInfo*, NUM_PROGRAMS> shader_infos{};
     bool last_shaders_valid = false;
 
+    /// True when no shader register, mapping, or removal changed since the last valid RefreshStages.
+    [[nodiscard]] bool StagesClean() const noexcept {
+        return !maxwell3d->dirty.flags[VideoCommon::Dirty::Shaders] && last_shaders_valid &&
+               removal_serial.load(std::memory_order_acquire) == seen_removal_serial &&
+               gpu_memory == seen_gpu_memory;
+    }
+
     /// The v2 cache that records the native programs lowered here, while one is open
     ShaderCacheV2::Cache* shader_cache_v2{};
 
@@ -238,6 +246,14 @@ private:
     std::atomic<u64> removal_serial{};
     u64 seen_removal_serial{};
     u64 seen_map_serial{};
+    const Tegra::MemoryManager* seen_gpu_memory{};
+
+    struct StageAddrEntry {
+        GPUVAddr gpu_addr{};
+        const ShaderInfo* info{};
+    };
+    static constexpr size_t StageAddrCacheSize = 1024;
+    std::array<StageAddrEntry, StageAddrCacheSize> stage_addr_cache{};
 };
 
 } // namespace VideoCommon

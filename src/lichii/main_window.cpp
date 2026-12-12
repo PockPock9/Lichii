@@ -49,6 +49,8 @@
 #include "lichii/mod_store/mod_store_dialog.h"
 #include "lichii/nup_dialogs.h"
 #include "lichii/recommended_settings_dialog.h"
+#include "lichii/settings_transfer_dialog.h"
+#include "lichii/util/settings_archive.h"
 #include "lichii/shader_warm_dialog.h"
 #include "lichii/spotlight/confirm.h"
 #include "lichii/spotlight/dialog.h"
@@ -121,15 +123,19 @@
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFileDialog>
+#include <QStandardPaths>
 #include <QFileInfo>
 #include <QFutureWatcher>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMimeData>
 #include <QPalette>
+#include <QPlainTextEdit>
 #include <QPointer>
 #include <QProgressDialog>
 #include <QScreen>
@@ -137,7 +143,9 @@
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSlider>
+#include <QSpinBox>
 #include <QStatusBar>
+#include <QTextEdit>
 #include <QToolTip>
 #include <QVBoxLayout>
 #include <QWidgetAction>
@@ -208,6 +216,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "frontend_common/play_time_manager.h"
 #include "frontend_common/recommended_settings.h"
 #include "frontend_common/save_sync.h"
+#include "frontend_common/settings_transfer.h"
 
 #ifdef ENABLE_UPDATE_CHECKER
 #include "frontend_common/update_checker.h"
@@ -244,6 +253,7 @@ static void KeepOnScreen(QWidget* window) {
 
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/common_funcs.h"
+#include "core/file_sys/content_archive.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/nup_convert.h"
 #include "core/file_sys/nup_writer.h"
@@ -317,8 +327,7 @@ static inline void ApplyWindowsTitleBarDarkMode(HWND hwnd, bool enabled) {
     BOOL val = enabled ? TRUE : FALSE;
     // 35 = DWMWA_CAPTION_COLOR: the Lichii window colour, so the title bar matches the dialog
     const QColor window = Spotlight::Color::Window();
-    const COLORREF caption =
-        UISettings::IsLichiiTheme() ? RGB(window.red(), window.green(), window.blue()) : 0xFFFFFFFF;
+    const COLORREF caption = RGB(window.red(), window.green(), window.blue());
     DwmSetWindowAttribute(hwnd, 35, &caption, sizeof(caption));
     // 20 = Win11/21H2+
     if (SUCCEEDED(DwmSetWindowAttribute(hwnd, 20, &val, sizeof(val))))
@@ -474,6 +483,36 @@ const int MainWindow::max_recent_files_item;
 
 namespace {
 
+// Copy, cut and paste go to a focused text widget, read-only ones included, before any hotkey bound
+// to the same keys (Direct Connect to Room on Ctrl+C, the performance overlay on Ctrl+V).
+class TextEditKeyFilter final : public QObject {
+public:
+    using QObject::QObject;
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override {
+        if (event->type() != QEvent::ShortcutOverride) {
+            return false;
+        }
+        const auto* key = static_cast<QKeyEvent*>(event);
+        if (!key->matches(QKeySequence::Copy) && !key->matches(QKeySequence::Cut) &&
+            !key->matches(QKeySequence::Paste)) {
+            return false;
+        }
+        const auto* label = qobject_cast<QLabel*>(watched);
+        const bool text = qobject_cast<QLineEdit*>(watched) ||
+                          qobject_cast<QTextEdit*>(watched) ||
+                          qobject_cast<QPlainTextEdit*>(watched) ||
+                          qobject_cast<QAbstractSpinBox*>(watched) ||
+                          (label && label->hasSelectedText());
+        if (!text) {
+            return false;
+        }
+        event->accept();
+        return true;
+    }
+};
+
 constexpr std::array<std::pair<u32, const char*>, 9> default_game_icon_sizes{
     std::make_pair(0, QT_TRANSLATE_NOOP("MainWindow", "None")),
     std::make_pair(UISettings::AutomaticGameIconSize, QT_TRANSLATE_NOOP("MainWindow", "Automatic")),
@@ -544,21 +583,6 @@ bool WriteNextendoProfile(Service::Account::ProfileManager& manager, const Commo
 
 } // namespace
 
-#ifndef _WIN32
-// TODO(crueter): carboxyl does this, is it needed in qml?
-inline static bool isDarkMode() {
-#if QT_VERSION >= QT_VERSION_CHECK(6, 5, 0)
-    const auto scheme = QGuiApplication::styleHints()->colorScheme();
-    return scheme == Qt::ColorScheme::Dark;
-#else
-    const QPalette defaultPalette;
-    const auto text = defaultPalette.color(QPalette::WindowText);
-    const auto window = defaultPalette.color(QPalette::Window);
-    return text.lightness() > window.lightness();
-#endif // QT_VERSION
-}
-#endif // _WIN32
-
 MainWindow::MainWindow(bool has_broken_vulkan)
     : ui{std::make_unique<Ui::MainWindow>()},
       input_subsystem{std::make_shared<InputCommon::InputSubsystem>()}, user_data_migrator{this} {
@@ -585,14 +609,12 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 
     setAcceptDrops(true);
     ui->setupUi(this);
+    qApp->installEventFilter(new TextEditKeyFilter(this));
     statusBar()->hide();
 
-    startup_icon_theme = QIcon::themeName();
     // fallback can only be set once, colorful theme icons are okay on both light/dark
     QIcon::setFallbackThemeName(QStringLiteral("colorful"));
     QIcon::setFallbackSearchPaths(QStringList(QStringLiteral(":/icons")));
-
-    default_theme_paths = QIcon::themeSearchPaths();
 
     Spotlight::SetBackgroundTone(UISettings::values.background_tone.GetValue());
     UpdateUITheme();
@@ -623,6 +645,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
 #ifdef ENABLE_UPDATE_CHECKER
     connect(&update_watcher, &QFutureWatcher<UpdateChecker::CheckResult>::finished, this,
             &MainWindow::OnEmulatorUpdateAvailable);
+    if (ResolveUpdateChannel()) {
+        config->SaveAllValues();
+    }
     if (UISettings::values.check_for_updates) {
         CheckForUpdates(false);
     }
@@ -648,7 +673,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
                 }
                 QMessageBox::warning(this, tr("Signed out of Nextendo"),
                                      why + QLatin1Char(' ') +
-                                         tr("Sign in again in Configure > Network."));
+                                         tr("Sign in again in Settings › System › Network."));
             });
     connect(&nextendo_status_watcher,
             &QFutureWatcher<std::optional<Common::Nextendo::OnlineStatus>>::finished, this, [this] {
@@ -663,7 +688,7 @@ MainWindow::MainWindow(bool has_broken_vulkan)
                 QString message;
                 if (!Common::Nextendo::LoadAccount(nextendo_status_profile)) {
                     message = tr("Nextendo online play is on, but you aren't signed in. Sign in "
-                                 "in Configure > Network.");
+                                 "in Settings › System › Network.");
                 } else if (status && !status->allow) {
                     LOG_WARNING(Frontend, "nextendo.network refuses online play: {}",
                                 status->reason);
@@ -677,8 +702,13 @@ MainWindow::MainWindow(bool has_broken_vulkan)
             &QFutureWatcher<std::optional<Common::Nextendo::GameCatalog>>::finished, this, [this] {
                 const auto catalog = nextendo_catalog_watcher.result();
                 const auto check = std::exchange(nextendo_version_check, std::nullopt);
-                if (!check) {
+                if (!check || !emulation_running ||
+                    check->first != QtCommon::system->GetApplicationProcessProgramID()) {
                     return;
+                }
+                if (catalog) {
+                    Common::Nextendo::SetGameOnlineSupported(
+                        Common::Nextendo::IsTitleSupported(*catalog, check->first));
                 }
                 // Switch 2 titles are checked without the catalogue, which doesn't list them.
                 const auto verdict = Common::Nextendo::CheckGameVersion(
@@ -690,8 +720,8 @@ MainWindow::MainWindow(bool has_broken_vulkan)
                         !Common::Nextendo::MissingSwitch2Scope(check->first, *account).empty()) {
                         statusBar()->showMessage(
                             tr("This game plays online through NextRupees. Sign in to Nextendo "
-                               "again in Configure > Network and allow it, then turn on Online "
-                               "play on the NextRupees page of the Nextendo App."),
+                               "again in Settings › System › Network and allow it, then turn on "
+                               "Online play on the NextRupees page of the Nextendo App."),
                             30000);
                     }
                     return;
@@ -754,6 +784,9 @@ MainWindow::MainWindow(bool has_broken_vulkan)
         }
         launch =
             Core::ParseLaunchParams(*QtCommon::system, args_cstr.size(), args_cstr.data(), nullptr);
+        if (launch->override_gdb_port) {
+            Settings::SetGdbStubLaunchPort(*launch->override_gdb_port);
+        }
     }
     const bool launch_home = launch && launch->filepath.empty() && !launch->launch_setup &&
                              launch->launch_qlaunch;
@@ -833,49 +866,6 @@ MainWindow::MainWindow(bool has_broken_vulkan)
     // so now we have to make this completely unnecessary call
     // to prevent the UI from blowing up.
     UpdateUITheme();
-
-    // Once FixProfiles has read the configured NAND and -u may have picked another user.
-    Common::Nextendo::MigrateAccountFile(
-        Service::Account::Nextendo::CurrentProfile(*QtCommon::system));
-    // A default user made for an unreadable profiles.dat would make every account an orphan.
-    auto& profile_manager = QtCommon::system->GetProfileManager();
-    auto orphans =
-        profile_manager.UserSaveFileRead()
-            ? Common::Nextendo::OrphanAccounts(profile_manager.FindExistingProfileUUIDs())
-            : std::vector<Common::UUID>{};
-    std::erase_if(orphans, [kept = Settings::values.nextendo_kept_accounts.GetValue()](
-                               const Common::UUID& profile) {
-        return kept.find(profile.FormattedString()) != std::string::npos;
-    });
-    if (!orphans.empty()) {
-        const auto answer = QMessageBox::question(
-            this, tr("Nextendo Sign-ins"),
-            tr("Lichii found Nextendo sign-ins for %n profile(s) this NAND doesn't have. Profiles "
-               "deleted in an older build left theirs behind.\n\nRemove and sign out those "
-               "sign-ins? Keep them if the profiles are in another NAND folder.",
-               "", static_cast<int>(orphans.size())));
-        if (answer == QMessageBox::Yes) {
-            for (const auto& profile : orphans) {
-                const auto account = Common::Nextendo::LoadAccount(profile);
-                Common::Nextendo::ClearAccount(profile);
-                if (account && !account->refresh_token.empty()) {
-                    void(QtConcurrent::run(
-                        [client_id = Settings::values.nextendo_client_id.GetValue(),
-                         token = account->refresh_token] {
-                            Common::Nextendo::RevokeToken(client_id, token);
-                        }));
-                }
-            }
-        } else {
-            std::string kept = Settings::values.nextendo_kept_accounts.GetValue();
-            for (const auto& profile : orphans) {
-                kept += fmt::format("{}{}", kept.empty() ? "" : ",", profile.FormattedString());
-            }
-            Settings::values.nextendo_kept_accounts = kept;
-        }
-    }
-    nextendo_session_timer.start(std::chrono::minutes{2});
-    KeepNextendoSessionAlive();
 
     if (launch_home) {
         startup_qlaunch_connection = connect(
@@ -1983,7 +1973,10 @@ void MainWindow::RestoreUIState() {
     render_window->restoreGeometry(UISettings::values.renderwindow_geometry);
 
     game_list->LoadInterfaceLayout();
+    SyncUIActions();
+}
 
+void MainWindow::SyncUIActions() {
     ui->action_Single_Window_Mode->setChecked(UISettings::values.single_window_mode.GetValue());
     ToggleWindowMode();
 
@@ -2051,6 +2044,8 @@ void MainWindow::ConnectWidgetEvents() {
             [this](u64 program_id) { QtCommon::Path::OpenShaderCache(program_id, this); });
     connect(game_list, &GameList::RemoveInstalledEntryRequested, this,
             &MainWindow::OnGameListRemoveInstalledEntry);
+    connect(game_list, &GameList::InstallContentRequested, this, &MainWindow::InstallFilesToNAND);
+    game_list->SetInstallAction(ui->action_Install_File_NAND);
     connect(game_list, &GameList::RemoveFileRequested, this, &MainWindow::OnGameListRemoveFile);
     connect(game_list, &GameList::RemovePlayTimeRequested, this,
             &MainWindow::OnGameListRemovePlayTimeData);
@@ -2284,17 +2279,34 @@ void MainWindow::ConnectMenuEvents() {
             !Settings::values.recommended_settings_backup.GetValue().empty());
     });
     connect_menu(ui->action_Data_Manager, &MainWindow::OnDataDialog);
+    connect_menu(ui->action_Export_Settings, &MainWindow::OnExportSettings);
+    connect_menu(ui->action_Import_Settings, &MainWindow::OnImportSettings);
+    connect_menu(ui->action_Undo_Settings_Import, &MainWindow::OnUndoSettingsImport);
+    connect(ui->menu_Tools, &QMenu::aboutToShow, this, [this] {
+        ui->action_Export_Settings->setEnabled(!emulation_running);
+        ui->action_Import_Settings->setEnabled(!emulation_running);
+        ui->action_Undo_Settings_Import->setEnabled(!emulation_running);
+        ui->action_Undo_Settings_Import->setVisible(FrontendCommon::SettingsTransfer::HasBackup());
+    });
 
 #if defined(ENABLE_UPDATE_CHECKER) && (defined(__linux__) || defined(_WIN32))
     auto* restore_action = ui->menu_Help->addAction(tr("Restore Previous Version..."));
     restore_action->setVisible(false);
 #ifdef __linux__
+    // The AppImage, whose old copy sits beside it, or the backup an unpacked package keeps.
     const auto previous_version = [] {
         const std::filesystem::path target{qEnvironmentVariable("APPIMAGE").toStdString()};
         std::error_code ec;
-        return !target.empty() && std::filesystem::is_regular_file(
-                                      UpdateInstaller::PreviousPath(target), ec)
-                   ? target
+        if (!target.empty()) {
+            return std::filesystem::is_regular_file(UpdateInstaller::PreviousPath(target), ec)
+                       ? target
+                       : std::filesystem::path{};
+        }
+        const auto root = UpdateInstaller::PackageRoot(
+            std::filesystem::path{QCoreApplication::applicationFilePath().toStdString()});
+        const auto backup = root.empty() ? root : root / UpdateInstaller::BackupName;
+        return !backup.empty() && std::filesystem::is_directory(backup, ec)
+                   ? backup
                    : std::filesystem::path{};
     };
 #else
@@ -2326,10 +2338,14 @@ void MainWindow::ConnectMenuEvents() {
 #ifdef __linux__
         const UpdateInstaller::Lock lock{UpdateInstaller::LockPath(previous)};
         std::error_code ec;
+        const bool package = std::filesystem::is_directory(previous, ec);
         if (!lock.Held()) {
             ec = std::make_error_code(std::errc::device_or_resource_busy);
         }
-        if (!lock.Held() || !UpdateInstaller::Rollback(previous, ec)) {
+        const bool restored =
+            lock.Held() && (package ? UpdateInstaller::Install(previous, previous.parent_path(), ec)
+                                    : UpdateInstaller::Rollback(previous, ec));
+        if (!restored) {
             LOG_ERROR(Frontend, "Could not restore the previous version: {}", ec.message());
             QtCommon::Frontend::Critical(tr("Failed to restore"),
                                          tr("Could not restore the previous version: %1")
@@ -2337,7 +2353,8 @@ void MainWindow::ConnectMenuEvents() {
             return;
         }
         LOG_INFO(Frontend, "Restored the previous version of {}", previous.string());
-        UpdateDialog::Restart(this, QString::fromStdString(previous.string()));
+        UpdateDialog::Restart(this, package ? QCoreApplication::applicationFilePath()
+                                            : QString::fromStdString(previous.string()));
 #else
         UpdateDialog::LaunchInstaller(this, QString::fromStdWString(previous.wstring()));
 #endif
@@ -2768,6 +2785,7 @@ bool MainWindow::ConfirmLowRamBoot(const QString& filename,
     if (!UISettings::values.show_low_ram_warning.GetValue() ||
         !Common::IsBelowSwitch2RamMinimum(ram) ||
         !Core::FindSwitch2Program(
+            *QtCommon::system,
             Core::GetGameFileFromPath(QtCommon::vfs, filename.toUtf8().constData()),
             params.program_id, params.program_index)) {
         return true;
@@ -2883,6 +2901,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         StoreRecentFile(filename); // Put the filename on top of the list
     }
 
+    // The low-RAM check reads the platform from the updates this container brings.
+    QtCommon::Content::configureFilesystemProvider(filename.toStdString());
     if (params.launch_type == Service::AM::LaunchType::FrontendInitiated &&
         !ConfirmLowRamBoot(filename, params)) {
         return;
@@ -2897,7 +2917,6 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
 
     last_filename_booted = filename;
 
-    QtCommon::Content::configureFilesystemProvider(filename.toStdString());
     const auto v_file = Core::GetGameFileFromPath(QtCommon::vfs, filename.toUtf8().constData());
     const auto loader =
         Loader::GetLoader(*QtCommon::system, v_file, params.program_id, params.program_index);
@@ -3014,15 +3033,16 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     LOG_INFO(Frontend, "Core load completed: elapsed_ms={}", load_timer.elapsed());
 
     const auto report_program_id = QtCommon::system->GetApplicationProcessProgramID();
+    booted_program_id = report_program_id != 0 ? report_program_id : title_id;
     if (Settings::CurrentProgramIsSwitch2() && report_program_id != 0) {
         auto& session = report_session.emplace();
         session.program_id = report_program_id;
+        auto& report_loader = QtCommon::system->GetAppLoader();
         const FileSys::PatchManager pm(report_program_id,
                                        QtCommon::system->GetFileSystemController(),
                                        QtCommon::system->GetContentProvider());
         if (const auto metadata = pm.GetControlMetadata(); metadata.first) {
             session.title = QString::fromStdString(metadata.first->GetApplicationName());
-            session.game_version = QString::fromStdString(metadata.first->GetVersionString());
         }
         if (session.title.trimmed().isEmpty()) {
             std::string title;
@@ -3031,11 +3051,20 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
             }
         }
         FileSys::VirtualFile update_raw;
-        auto& report_loader = QtCommon::system->GetAppLoader();
+        session.game_version =
+            QString::fromStdString(report_loader.ReadBootVersion(*QtCommon::system));
         report_loader.ReadUpdateRaw(update_raw);
         QList<CompatibilityReporting::Addon> mods;
         QList<CompatibilityReporting::Addon> updates;
-        for (const auto& patch : pm.GetPatches(update_raw)) {
+        u64 source_id{};
+        report_loader.ReadBootSourceProgramId(source_id);
+        const FileSys::PatchManager source_patches(source_id != 0 ? source_id : report_program_id,
+                                                   QtCommon::system->GetFileSystemController(),
+                                                   QtCommon::system->GetContentProvider());
+        for (const auto& patch : source_patches.GetPatches(update_raw)) {
+            if (patch.type == FileSys::PatchType::Update && !report_loader.BootsInstalledUpdate()) {
+                continue;
+            }
             auto* entries = patch.type == FileSys::PatchType::Mod      ? &mods
                             : patch.type == FileSys::PatchType::Update ? &updates
                                                                        : nullptr;
@@ -3044,14 +3073,9 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                                     QString::fromStdString(patch.version), patch.enabled});
             }
         }
-        if (report_loader.GetFileType() == Loader::FileType::NUP) {
-            std::string version;
-            if (report_loader.ReadDisplayVersion(version) == Loader::ResultStatus::Success &&
-                !version.empty()) {
-                session.game_version = QString::fromStdString(version);
-                updates.push_back(
-                    {QStringLiteral("Loaded NUP package"), session.game_version, true});
-            }
+        if (const auto version = report_loader.ReadContainerUpdateVersion()) {
+            updates.push_back({QStringLiteral("Embedded update"), QString::fromStdString(*version),
+                               true});
         }
         session.mods = CompatibilityReporting::SummarizeEnabledAddons(mods);
         session.updates = CompatibilityReporting::SummarizeEnabledAddons(updates);
@@ -3138,7 +3162,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     connect(
         QtCommon::emu_thread.get(), &EmuThread::ShaderCacheReloadStarted, this,
         [this] {
-            loading_screen->Prepare(QtCommon::system->GetAppLoader());
+            loading_screen->Prepare(QtCommon::system->GetAppLoader(), current_game_title,
+                                    current_game_version);
             loading_screen->show();
             render_window->hide();
             OnToggleStatusBar();
@@ -3181,19 +3206,14 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     render_window->InitializeCamera();
 
     std::string title_name;
-    std::string title_version;
     const auto res = QtCommon::system->GetGameName(title_name);
 
-    const auto metadata = [title_id] {
-        const FileSys::PatchManager pm(title_id, QtCommon::system->GetFileSystemController(),
-                                       QtCommon::system->GetContentProvider());
-        return pm.GetControlMetadata();
-    }();
+    const FileSys::PatchManager pm(title_id, QtCommon::system->GetFileSystemController(),
+                                   QtCommon::system->GetContentProvider());
+    const auto title_version = QtCommon::system->GetAppLoader().ReadBootVersion(*QtCommon::system);
+    const auto metadata = pm.GetControlMetadata();
     if (metadata.first != nullptr) {
-        title_version = metadata.first->GetVersionString();
         title_name = metadata.first->GetApplicationName();
-    } else {
-        QtCommon::system->GetAppLoader().ReadDisplayVersion(title_version);
     }
     if (res != Loader::ResultStatus::Success || title_name.empty()) {
         title_name = Common::FS::PathToUTF8String(
@@ -3212,9 +3232,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
                      .toStdString();
     LOG_INFO(Frontend, "Booting game: {:016X} | {} | {}", title_id, title_name, title_version);
     const auto gpu_vendor = QtCommon::system->GPU().Renderer().GetDeviceVendor();
-    UpdateWindowTitle(title_name, title_version, gpu_vendor);
-    running_title_bar->SetGameTitle(display_title);
     current_game_title = display_title;
+    UpdateWindowTitle(title_name, title_version, gpu_vendor);
 
     loading_screen->Prepare(QtCommon::system->GetAppLoader(), display_title,
                             QString::fromStdString(title_version));
@@ -3236,10 +3255,6 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
     } else if (ui->action_Single_Window_Mode->isChecked()) {
         KeepOnScreen(this);
     }
-    CheckNextendoOnlineStatus();
-    CheckNextendoGameVersion(title_id, title_version);
-    nextendo_social_timer.start(Common::Nextendo::FriendsRefreshInterval);
-    UpdateNextendoSocial();
     OnStartGame();
 }
 
@@ -3455,6 +3470,8 @@ void MainWindow::OnEmulationStopped() {
     }
 
     emulation_running = false;
+    current_game_version.clear();
+    booted_program_id = 0;
     update_input_timer.setInterval(idle_input_update_timeout);
     nextendo_version_check.reset();
 
@@ -4145,7 +4162,7 @@ void MainWindow::OnGameListDumpRomFS(u64 program_id, const std::string& game_pat
         QMessageBox::warning(this, tr("RomFS Extraction Failed!"),
                              tr("There is not enough free space at %1 to extract the RomFS. Please "
                                 "free up space or select a different dump directory at "
-                                "Emulation > Configure > System > Filesystem > Dump Root")
+                                "Settings › General › Debug › Dump root")
                                  .arg(QString::fromStdString(path)));
         return;
     }
@@ -4356,15 +4373,57 @@ void MainWindow::IncrementInstallProgress() {
     install_progress->setValue(install_progress->value() + 1);
 }
 
+// Title IDs of the content in an installable file, empty when it can't be read.
+static std::vector<u64> InstallableTitleIds(const QString& filename) {
+    const auto file = QtCommon::vfs->OpenFile(filename.toStdString(), FileSys::OpenMode::Read);
+    if (file == nullptr) {
+        return {};
+    }
+    if (filename.endsWith(QStringLiteral("nca"), Qt::CaseInsensitive)) {
+        const FileSys::NCA nca(file);
+        // A patch NCA opened without its base still has its title ID.
+        if (nca.GetStatus() != Loader::ResultStatus::Success &&
+            nca.GetStatus() != Loader::ResultStatus::ErrorMissingBKTRBaseRomFS) {
+            return {};
+        }
+        return {nca.GetTitleId()};
+    }
+    std::shared_ptr<FileSys::NSP> nsp;
+    if (filename.endsWith(QStringLiteral("xci"), Qt::CaseInsensitive)) {
+        const FileSys::XCI xci(file);
+        if (xci.GetStatus() == Loader::ResultStatus::Success) {
+            nsp = xci.GetSecurePartitionNSP();
+        }
+    } else {
+        nsp = std::make_shared<FileSys::NSP>(file);
+    }
+    if (nsp == nullptr || nsp->GetStatus() != Loader::ResultStatus::Success) {
+        return {};
+    }
+    std::vector<u64> title_ids;
+    for (const auto& [title_id, ncas] : nsp->GetNCAs()) {
+        title_ids.push_back(title_id);
+    }
+    return title_ids;
+}
+
 void MainWindow::OnMenuInstallToNAND() {
+    InstallFilesToNAND(0);
+}
+
+void MainWindow::InstallFilesToNAND(u64 program_id) {
+    if (!ui->action_Install_File_NAND->isEnabled()) {
+        return;
+    }
+
     const QString file_filter =
         tr("Installable Switch File (*.nca *.nsp *.nsz *.xci *.xcz);;Nintendo Content Archive "
            "(*.nca);;Nintendo Submission Package (*.nsp *.nsz);;NX Cartridge "
            "Image (*.xci *.xcz)");
 
     QStringList filenames = QFileDialog::getOpenFileNames(
-        this, tr("Install Files"), QString::fromStdString(UISettings::values.roms_path),
-        file_filter);
+        this, program_id == 0 ? tr("Install Files") : tr("Install Update or DLC"),
+        QString::fromStdString(UISettings::values.roms_path), file_filter);
 
     if (filenames.isEmpty()) {
         return;
@@ -4379,6 +4438,30 @@ void MainWindow::OnMenuInstallToNAND() {
 
     if (files.isEmpty()) {
         return;
+    }
+
+    if (program_id != 0) {
+        // A Switch 2 Edition and its Switch 1 game share updates and DLC.
+        const auto game_of = [](u64 title_id) {
+            return FileSys::GetSwitch1ApplicationID(FileSys::GetBaseTitleID(title_id));
+        };
+        QStringList other_games;
+        for (const QString& file : files) {
+            const auto title_ids = InstallableTitleIds(file);
+            if (std::ranges::any_of(title_ids, [&](u64 title_id) {
+                    return game_of(title_id) != game_of(program_id);
+                })) {
+                other_games.append(QFileInfo(file).fileName());
+            }
+        }
+        if (!other_games.isEmpty() &&
+            !question(this, tr("Different Game"),
+                      tr("These files belong to a different game and install for that game:\n\n%1"
+                         "\n\nInstall them anyway?")
+                          .arg(other_games.join(QLatin1Char('\n'))),
+                      QMessageBox::Yes | QMessageBox::No, QMessageBox::No)) {
+            return;
+        }
     }
 
     // Save folder location of the first selected file
@@ -4399,6 +4482,7 @@ void MainWindow::OnMenuInstallToNAND() {
     QStringList new_files{};         // Newly installed files that do not yet exist in the NAND
     QStringList overwritten_files{}; // Files that overwrote those existing in the NAND
     QStringList failed_files{};      // Files that failed to install due to errors
+    QStringList partial_files{};     // Files whose titles installed only in part
     bool detected_base_install{};    // Whether a base game was attempted to be installed
 
     ui->action_Install_File_NAND->setEnabled(false);
@@ -4460,6 +4544,9 @@ void MainWindow::OnMenuInstallToNAND() {
             failed_files.append(QFileInfo(file).fileName());
             detected_base_install = true;
             break;
+        case ContentManager::InstallResult::PartialFailure:
+            partial_files.append(QFileInfo(file).fileName());
+            break;
         }
 
         --remaining;
@@ -4475,21 +4562,25 @@ void MainWindow::OnMenuInstallToNAND() {
     }
 
     const auto installed_count = static_cast<int>(new_files.size() + overwritten_files.size());
-    QMessageBox results(
-        failed_files.isEmpty() ? QMessageBox::Information : QMessageBox::Warning,
-        installed_count == 0 ? tr("Nothing was installed")
-                             : tr("Installed %n file(s)", "", installed_count),
-        QStringList{tr("%n new", "", static_cast<int>(new_files.size())),
-                    tr("%n replaced", "", static_cast<int>(overwritten_files.size())),
-                    tr("%n failed", "", static_cast<int>(failed_files.size()))}
-            .join(QStringLiteral(" \u00b7 ")),
-        QMessageBox::NoButton, this);
+    const bool all_installed = failed_files.isEmpty() && partial_files.isEmpty();
+    QStringList summary{tr("%n new", "", static_cast<int>(new_files.size())),
+                        tr("%n replaced", "", static_cast<int>(overwritten_files.size()))};
+    if (!partial_files.isEmpty()) {
+        summary.append(tr("%n partly installed", "", static_cast<int>(partial_files.size())));
+    }
+    summary.append(tr("%n failed", "", static_cast<int>(failed_files.size())));
+    QMessageBox results(all_installed ? QMessageBox::Information : QMessageBox::Warning,
+                        installed_count != 0      ? tr("Installed %n file(s)", "", installed_count)
+                        : partial_files.isEmpty() ? tr("Nothing was installed")
+                                                  : tr("Installed part of %n file(s)", "",
+                                                       static_cast<int>(partial_files.size())),
+                        summary.join(QStringLiteral(" \u00b7 ")), QMessageBox::NoButton, this);
     results.addButton(tr("Done"), QMessageBox::AcceptRole);
-    if (failed_files.isEmpty()) {
+    if (all_installed) {
         Spotlight::MarkSuccess(&results);
     }
     results.exec();
-    if (!new_files.isEmpty() || !overwritten_files.isEmpty()) {
+    if (!new_files.isEmpty() || !overwritten_files.isEmpty() || !partial_files.isEmpty()) {
         game_list->PopulateAsync(UISettings::values.game_dirs);
     }
     ui->action_Install_File_NAND->setEnabled(true);
@@ -4833,6 +4924,9 @@ void MainWindow::ToggleFullscreen() {
 // We're going to return the screen that the given window has the most pixels on
 static QScreen* GuessCurrentScreen(QWidget* window) {
     const QList<QScreen*> screens = QGuiApplication::screens();
+    if (screens.isEmpty()) {
+        return QGuiApplication::primaryScreen();
+    }
     return *std::max_element(
         screens.cbegin(), screens.cend(), [window](const QScreen* left, const QScreen* right) {
             const QSize left_size = left->geometry().intersected(window->geometry()).size();
@@ -4843,9 +4937,12 @@ static QScreen* GuessCurrentScreen(QWidget* window) {
 }
 
 bool MainWindow::UsingExclusiveFullscreen() {
+    const QString platform = QGuiApplication::platformName();
+    // On Linux (Wayland and X11), showFullScreen() sets compositor fullscreen without calling
+    // setWindowFlags(), which would destroy the native window under a live Vulkan/OpenGL surface.
     return Settings::values.fullscreen_mode.GetValue() == Settings::FullscreenMode::Exclusive ||
-           QGuiApplication::platformName() == QStringLiteral("wayland") ||
-           QGuiApplication::platformName() == QStringLiteral("wayland-egl");
+           platform == QStringLiteral("wayland") || platform == QStringLiteral("wayland-egl") ||
+           platform == QStringLiteral("xcb");
 }
 
 void MainWindow::ShowFullscreen() {
@@ -4857,7 +4954,12 @@ void MainWindow::ShowFullscreen() {
             window->showFullScreen();
             return;
         }
-        auto screen_geometry = GuessCurrentScreen(window)->geometry();
+        QScreen* current_screen = GuessCurrentScreen(window);
+        if (current_screen == nullptr) {
+            window->showFullScreen();
+            return;
+        }
+        auto screen_geometry = current_screen->geometry();
 #ifdef _WIN32
         MONITORINFO monitor_info{};
         monitor_info.cbSize = sizeof(monitor_info);
@@ -4956,7 +5058,9 @@ void MainWindow::HideFullscreen() {
 void MainWindow::ToggleWindowMode() {
     if (ui->action_Single_Window_Mode->isChecked()) {
         // Render in the main window...
-        render_window->BackupGeometry();
+        if (ui->horizontalLayout->indexOf(render_window) < 0) {
+            render_window->BackupGeometry();
+        }
         ui->horizontalLayout->addWidget(render_window);
         render_window->setFocusPolicy(Qt::StrongFocus);
         if (emulation_running) {
@@ -5158,7 +5262,7 @@ auto CaptureGameListPresentation() {
     return std::tuple{ui.show_add_ons.GetValue(), ui.show_types.GetValue(), ui.show_size.GetValue(),
                       ui.show_play_time.GetValue(), ui.folder_icon_size.GetValue(),
                       ui.row_1_text_id.GetValue(), ui.row_2_text_id.GetValue(),
-                      ui.steamgriddb_api_key.GetValue()};
+                      ui.steamgriddb_api_key.GetValue(), ui.steamgriddb_auto_art.GetValue()};
 }
 } // namespace
 
@@ -5171,14 +5275,9 @@ void MainWindow::OnConfigure() {
 #ifdef __unix__
     const bool old_force_x11 = UISettings::values.gui_force_x11.GetValue();
 #endif
-    const bool old_nextendo_sync = Settings::values.nextendo_sync_profile.GetValue();
-    const auto old_current_user = Settings::values.current_user.GetValue();
-    const auto nextendo_pid = [] {
-        const auto account = Common::Nextendo::LoadAccount(
-            Service::Account::Nextendo::CurrentProfile(*QtCommon::system));
-        return account ? account->pid : 0;
-    };
-    const u64 old_nextendo_pid = nextendo_pid();
+#ifdef ENABLE_UPDATE_CHECKER
+    const auto old_update_channel = UISettings::values.update_channel.GetValue();
+#endif
 
     Settings::SetConfiguringGlobal(true);
     UISettings::values.fullscreen = ui->action_Fullscreen->isChecked();
@@ -5270,11 +5369,6 @@ void MainWindow::OnConfigure() {
         GraphicsBackend::SetForceX11(UISettings::values.gui_force_x11.GetValue());
     }
 #endif
-    // Just ticked, or a sign-in or another user since.
-    if (!old_nextendo_sync || nextendo_pid() != old_nextendo_pid ||
-        Settings::values.current_user.GetValue() != old_current_user) {
-        SyncNextendoProfile(true);
-    }
 
     if (!multiplayer_state->IsHostingPublicRoom()) {
         multiplayer_state->UpdateCredentials();
@@ -5302,7 +5396,17 @@ void MainWindow::OnConfigure() {
 
     UISettings::values.configuration_applied = false;
 
+#ifdef ENABLE_UPDATE_CHECKER
+    ResolveUpdateChannel();
+#endif
     config->SaveAllValues();
+#ifdef ENABLE_UPDATE_CHECKER
+    // A switch between Stable and Nightly is only offered when asked for, so changing the channel
+    // checks it right away.
+    if (UISettings::values.update_channel.GetValue() != old_update_channel) {
+        CheckForUpdates(true);
+    }
+#endif
 
     if (result != QDialog::Accepted) {
         // Cancel after Apply: keep what was applied, drop the controller edits made after it
@@ -5494,12 +5598,6 @@ void MainWindow::OnToggleGraphicsAPI() {
         api = Settings::RendererBackend::OpenGL_SPIRV;
         break;
     case Settings::RendererBackend::OpenGL_SPIRV:
-        api = Settings::RendererBackend::Null;
-        break;
-#else
-    case Settings::RendererBackend::Vulkan:
-        api = Settings::RendererBackend::Null;
-        break;
 #endif
     case Settings::RendererBackend::Null:
         api = Settings::RendererBackend::Vulkan;
@@ -5615,19 +5713,10 @@ bool MainWindow::OpenModStore(QWidget* parent, u64 initial_title_id, const std::
             build && build->find_first_not_of('0') != std::string::npos) {
             result.build_id = QString::fromStdString(*build);
         }
-        const bool updatable = loader->IsRomFSUpdatable();
-        const bool native_nx = updatable && loader->GetFileType() == Loader::FileType::NX;
-        std::string version;
-        if (!native_nx && loader->ReadDisplayVersion(version) == Loader::ResultStatus::Success) {
-            result.display_version = QString::fromStdString(version).trimmed();
-        }
-        if (result.display_version.isEmpty() && updatable) {
-            const FileSys::PatchManager patch{id, system.GetFileSystemController(),
-                                             system.GetContentProvider()};
-            if (const auto control = patch.GetControlMetadata().first) {
-                result.display_version = QString::fromStdString(control->GetVersionString()).trimmed();
-            }
-        }
+        result.display_version =
+            QString::fromStdString(loader->ReadBootVersion(
+                                       system, Loader::AppLoader::BootVersionFormat::DisplayOnly))
+                .trimmed();
         return result;
     };
 
@@ -5822,7 +5911,7 @@ void MainWindow::LoadAmiibo(const QString& filename) {
         QMessageBox::warning(this, title, tr("The selected file is not a valid amiibo"));
         break;
     case InputCommon::VirtualAmiibo::Info::UnableToLoad:
-        QMessageBox::warning(this, title, tr("The selected file is already on use"));
+        QMessageBox::warning(this, title, tr("The selected file could not be opened"));
         break;
     case InputCommon::VirtualAmiibo::Info::WrongDeviceState:
         QMessageBox::warning(this, title, tr("The current game is not looking for amiibos"));
@@ -5994,6 +6083,131 @@ void MainWindow::OnDataDialog() {
     if (library_dirs() != before) {
         OnGameListRefresh();
     }
+}
+
+void MainWindow::OnExportSettings() {
+    namespace ST = FrontendCommon::SettingsTransfer;
+    if (emulation_running) {
+        return;
+    }
+    OnSaveConfig();
+    const auto collected = ST::Collect();
+    if (!collected) {
+        SettingsTransferDialog::ShowReadFailed(this);
+        return;
+    }
+    const auto& bundle = *collected;
+    if (!SettingsTransferDialog::AskExport(this, bundle)) {
+        return;
+    }
+    const QString extension = QString::fromLatin1(ST::Extension);
+    const QString suggested =
+        QDir(QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation))
+            .filePath(QStringLiteral("lichii-settings-%1.%2")
+                          .arg(QDate::currentDate().toString(Qt::ISODate), extension));
+    QString path = QFileDialog::getSaveFileName(
+        this, tr("Export Settings"), suggested,
+        tr("Lichii settings (*.%1)").arg(extension));
+    if (path.isEmpty()) {
+        return;
+    }
+    if (!path.endsWith(QLatin1Char{'.'} + extension, Qt::CaseInsensitive)) {
+        path += QLatin1Char{'.'} + extension;
+    }
+    if (!SettingsArchive::Write(path, ST::Pack(bundle))) {
+        SettingsTransferDialog::ShowExportFailed(this, path);
+        return;
+    }
+    LOG_INFO(Frontend, "Exported {} settings files", bundle.files.size());
+    SettingsTransferDialog::ShowExported(this, path);
+}
+
+void MainWindow::OnImportSettings() {
+    namespace ST = FrontendCommon::SettingsTransfer;
+    if (emulation_running) {
+        return;
+    }
+    const QString path = QFileDialog::getOpenFileName(
+        this, tr("Import Settings"),
+        QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation),
+        tr("Lichii settings (*.%1);;All files (*)").arg(QString::fromLatin1(ST::Extension)));
+    if (path.isEmpty()) {
+        return;
+    }
+    ST::Opened opened;
+    if (const auto entries = SettingsArchive::Read(path)) {
+        opened = ST::Unpack(*entries);
+    } else {
+        opened.error = ST::OpenError::NotSettingsFile;
+    }
+    if (!opened.bundle) {
+        LOG_WARNING(Frontend, "Not importing settings: {} (format {})",
+                    opened.error == ST::OpenError::NewerFormat ? "newer format"
+                                                               : "not a settings file",
+                    opened.manifest.format_version);
+        SettingsTransferDialog::ShowOpenError(this, opened);
+        return;
+    }
+    // A game can start behind the dialogs; leave its settings alone then.
+    OnSaveConfig();
+    const auto plan = ST::Plan(*opened.bundle);
+    if (!SettingsTransferDialog::AskImport(this, opened.bundle->manifest, plan) ||
+        emulation_running) {
+        return;
+    }
+    LOG_INFO(Frontend, "Importing settings from {} ({}): {} files, {} paths moved, {} dropped",
+             opened.bundle->manifest.build, opened.bundle->manifest.os, plan.files.size(),
+             plan.moved.size(), plan.dropped.size());
+    if (ReplaceSettingsFiles([&] { return ST::Apply(plan); })) {
+        SettingsTransferDialog::ShowImported(this, plan);
+    } else {
+        SettingsTransferDialog::ShowImportFailed(this);
+    }
+}
+
+void MainWindow::OnUndoSettingsImport() {
+    if (emulation_running || !SettingsTransferDialog::AskUndo(this) || emulation_running) {
+        return;
+    }
+    SettingsTransferDialog::ShowUndone(
+        this, ReplaceSettingsFiles(FrontendCommon::SettingsTransfer::RestoreBackup));
+}
+
+bool MainWindow::ReplaceSettingsFiles(const std::function<bool()>& replace) {
+    OnSaveConfig();
+    // The library scan reads the settings cleared below.
+    const bool scan_enabled = game_list->IsScanEnabled();
+    game_list->SetScanEnabled(false);
+    const bool old_dev_keys = Settings::values.use_dev_keys.GetValue();
+    // The config saves itself when destroyed, so it goes before the files change.
+    config.reset();
+    const bool replaced = replace();
+
+    // Reading the config appends to these lists.
+    UISettings::values.game_dirs.clear();
+    UISettings::values.favorited_ids.clear();
+    UISettings::values.ryujinx_link_paths.clear();
+    UISettings::values.shortcuts.clear();
+    Settings::values.external_content_dirs.clear();
+    Settings::values.disabled_addons.clear();
+    config = std::make_unique<QtConfig>();
+
+    Settings::UpdateGPUAccuracy();
+    QtCommon::system->ApplySettings();
+    QtCommon::system->HIDCore().ReloadInputDevices();
+    InitializeHotkeys();
+    UpdateRecentFiles();
+    SyncUIActions();
+    SetDiscordEnabled(UISettings::values.enable_discord_presence.GetValue());
+    SetGamemodeEnabled(UISettings::values.enable_gamemode.GetValue());
+    UpdateUITheme();
+    emit UpdateThemedIcons();
+    UpdateStatusButtons();
+    // The NAND and SD card folders may have changed with the files.
+    game_list->SetScanEnabled(scan_enabled);
+    game_list->RefreshContent(Settings::values.use_dev_keys.GetValue() != old_dev_keys);
+    SetFirmwareVersion();
+    return replaced;
 }
 
 void MainWindow::OnFocusLibrarySearch() {
@@ -6522,7 +6736,7 @@ void MainWindow::PrepareShaderPrecache(u64 title_id, const std::filesystem::path
                            "which takes a few minutes. Later launches only build what is new, "
                            "until the GPU driver changes. The loading screen has a Skip "
                            "button.\n\n"
-                           "You can change this in Configure, Graphics, Advanced."),
+                           "You can change this in Settings › Graphics › Advanced › Shaders."),
                         QMessageBox::NoButton, this);
         QPushButton* const precache = box.addButton(tr("Precache now"), QMessageBox::AcceptRole);
         box.addButton(tr("Start without"), QMessageBox::RejectRole);
@@ -6677,13 +6891,14 @@ void MainWindow::WriteNupMetadata(const std::string& game_path, FileSys::Nup::Me
         QtCommon::provider->ClearAllEntries();
     }
     StartNupJob(game_path, tr("Saving into the NUP"), title, icon,
-                [this, archive, edit, on_success = std::move(on_success)](
+                [this, archive, edit, readers = QtCommon::vfs, on_success = std::move(on_success)](
                     const NupJobProgress& report,
                     const std::atomic_bool* cancel) -> std::function<void()> {
                     std::string error;
                     const auto result = FileSys::Nup::EditNupMetadata(
                         archive, edit, &error, cancel,
-                        [&](const FileSys::Nup::PackProgress& p) { report({}, p); });
+                        [&](const FileSys::Nup::PackProgress& p) { report({}, p); },
+                        readers.get());
                     return [this, result, error, on_success, archive] {
                         SCOPE_EXIT {
                             if (!close_pending) {
@@ -6745,9 +6960,13 @@ void MainWindow::WriteArchiveFromSettings(u64 title_id, const std::string& game_
             if (nx_metadata_write_in_progress) {
                 ArchiveNotice(this, tr("NX Archive"), busy);
             } else if (CanWriteNxMetadata()) {
-                nx_artwork_title_id = title_id;
-                nx_tools->SetNxIcon(game_path, *icon,
-                                    [this] { return PrepareNxMetadataWrite(); });
+                nx_tools->SetNxIcon(game_path, *icon, [this, title_id] {
+                    if (!PrepareNxMetadataWrite()) {
+                        return false;
+                    }
+                    nx_artwork_title_id = title_id;
+                    return true;
+                });
             }
         }
 #endif
@@ -6958,11 +7177,17 @@ void MainWindow::CheckNextendoOnlineStatus() {
         }));
 }
 
-void MainWindow::CheckNextendoGameVersion(u64 title_id, std::string version) {
-    if (!Common::Nextendo::OnlinePlayActive()) {
+void MainWindow::CheckNextendoGameVersion(u64 title_id,
+                                         std::optional<std::string> foreground_version) {
+    if (title_id == 0 || !Common::Nextendo::OnlinePlayActive()) {
+        nextendo_version_check.reset();
         return;
     }
-    nextendo_version_check.emplace(title_id, std::move(version));
+    if (!foreground_version) {
+        foreground_version = QtCommon::system->GetAppLoader().ReadBootVersion(
+            *QtCommon::system, Loader::AppLoader::BootVersionFormat::DisplayOnly);
+    }
+    nextendo_version_check.emplace(title_id, std::move(*foreground_version));
     if (nextendo_catalog_watcher.isRunning()) {
         return;
     }
@@ -6973,21 +7198,58 @@ void MainWindow::CheckNextendoGameVersion(u64 title_id, std::string version) {
 }
 
 #ifdef ENABLE_UPDATE_CHECKER
+namespace {
+
+QString RunningBuildName() {
+    const std::string_view tag{Common::g_build_release_tag};
+    if (tag == UpdateChecker::NightlyTag) {
+        return QStringLiteral("nightly %1").arg(QString::fromUtf8(Common::g_scm_rev).left(10));
+    }
+    return QString::fromUtf8(Common::g_build_release_tag);
+}
+
+} // namespace
+
+UpdateChecker::Channel MainWindow::SelectedUpdateChannel() {
+    return UISettings::values.update_channel.GetValue() == Settings::UpdateChannel::Nightly
+               ? UpdateChecker::Channel::Nightly
+               : UpdateChecker::Channel::Stable;
+}
+
+bool MainWindow::ResolveUpdateChannel() {
+    if (UISettings::values.update_channel.GetValue() != Settings::UpdateChannel::Unset) {
+        return false;
+    }
+    // The first build to run picks its own channel: a nightly build keeps getting nightlies.
+    UISettings::values.update_channel =
+        UpdateChecker::ChannelOfTag(Common::g_build_release_tag) == UpdateChecker::Channel::Nightly
+            ? Settings::UpdateChannel::Nightly
+            : Settings::UpdateChannel::Stable;
+    return true;
+}
+
 void MainWindow::CheckForUpdates(bool manual) {
     if (update_check_running) {
         // Report the check already in flight instead of starting another one.
         update_check_manual |= manual;
         return;
     }
+    const auto channel = SelectedUpdateChannel();
     update_check_running = true;
     update_check_manual = manual;
-    update_future = QtConcurrent::run([] { return UpdateChecker::Check(); });
+    update_check_channel = channel;
+    update_future = QtConcurrent::run([channel] { return UpdateChecker::Check(channel); });
     update_watcher.setFuture(update_future);
 }
 
 void MainWindow::OnEmulatorUpdateAvailable() {
     const bool manual = std::exchange(update_check_manual, false);
     update_check_running = false;
+    // The channel changed while this check ran: its answer is for the other channel.
+    if (update_check_channel != SelectedUpdateChannel()) {
+        CheckForUpdates(manual);
+        return;
+    }
     const auto result = update_future.result();
     if (manual && result.failure != UpdateChecker::Failure::None) {
         const auto title = tr("Check for Updates");
@@ -6998,6 +7260,11 @@ void MainWindow::OnEmulatorUpdateAvailable() {
                 tr("This test or development build (%1) has no published release tag. Download "
                    "a release from GitHub to get updates.")
                     .arg(QString::fromUtf8(Common::g_build_version)));
+            break;
+        case UpdateChecker::Failure::NoNightly:
+            QMessageBox::information(this, title,
+                                     tr("No nightly build is published yet. Try again later, or "
+                                        "switch the update channel back to Stable."));
             break;
         case UpdateChecker::Failure::RateLimited:
             QMessageBox::warning(this, title,
@@ -7032,24 +7299,31 @@ void MainWindow::OnEmulatorUpdateAvailable() {
     }
     if (!result.update) {
         if (manual) {
-            QMessageBox::information(this, tr("Check for Updates"),
-                                     tr("You're on the latest build (%1).")
-                                         .arg(QString::fromUtf8(Common::g_build_release_tag)));
+            QMessageBox::information(
+                this, tr("Check for Updates"),
+                tr("You're on the latest build (%1).").arg(RunningBuildName()));
         }
         return;
     }
 
     const auto& release = *result.update;
     const auto now = static_cast<unsigned long long>(QDateTime::currentSecsSinceEpoch());
-    if (!manual && (UISettings::values.skipped_update_tag.GetValue() == release.tag ||
-                    UISettings::values.update_remind_at.GetValue() > now)) {
+    // A switch to the other channel may be a downgrade, so it is never offered unasked.
+    if (!manual &&
+        (result.channel_switch ||
+         UISettings::values.skipped_update_tag.GetValue() == UpdateChecker::SkipKey(release) ||
+         UISettings::values.update_remind_at.GetValue() > now)) {
         return;
     }
 
-    UpdateDialog dialog(release, this);
-    switch (dialog.exec()) {
+    UpdateDialog dialog(release, result.channel_switch, RunningBuildName(), this);
+    const auto answer = dialog.exec();
+    if (result.channel_switch) {
+        return;
+    }
+    switch (answer) {
     case UpdateDialog::SkipVersion:
-        UISettings::values.skipped_update_tag = release.tag;
+        UISettings::values.skipped_update_tag = UpdateChecker::SkipKey(release);
         break;
     case QDialog::Rejected:
         UISettings::values.update_remind_at = now + 24 * 60 * 60;
@@ -7070,19 +7344,26 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
         game_list->SetReportableProgramId(0);
     }
 
+    const bool is_booted_program = program_id == booted_program_id;
     std::string title_name;
     std::string title_version;
-
-    // The loader's name stays when the game has no control metadata (a NUP without an installed
-    // control record), as on boot.
-    if (QtCommon::system->GetGameName(title_name) != Loader::ResultStatus::Success) {
-        title_name.clear();
+    if (is_booted_program) {
+        if (QtCommon::system->GetGameName(title_name) != Loader::ResultStatus::Success) {
+            title_name.clear();
+        }
+        title_version = QtCommon::system->GetAppLoader().ReadBootVersion(*QtCommon::system);
     }
 
     const FileSys::PatchManager pm(program_id, QtCommon::system->GetFileSystemController(),
                                    QtCommon::system->GetContentProvider());
+    if (!is_booted_program) {
+        if (auto update_version = pm.GetEnabledUpdateDisplayVersion(false)) {
+            title_version = std::move(*update_version);
+        } else {
+            title_version = pm.GetBaseDisplayVersion();
+        }
+    }
     if (const auto metadata = pm.GetControlMetadata(); metadata.first != nullptr) {
-        title_version = metadata.first->GetVersionString();
         if (auto metadata_name = metadata.first->GetApplicationName(); !metadata_name.empty()) {
             title_name = std::move(metadata_name);
         }
@@ -7093,6 +7374,7 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
     if (title_name.empty()) {
         title_name = fmt::format("{:016X}", program_id);
     }
+    current_game_title = QString::fromStdString(title_name);
 
     if (const auto* process = QtCommon::system->Kernel().ApplicationProcess(); process != nullptr) {
         const auto instruction_set_suffix = process->Is64Bit() ? tr("(64-bit)") : tr("(32-bit)");
@@ -7106,7 +7388,8 @@ void MainWindow::OnApplicationChanged(u64 program_id) {
 
     UpdateWindowTitle(title_name, title_version,
                       QtCommon::system->GPU().Renderer().GetDeviceVendor());
-    CheckNextendoGameVersion(program_id, std::move(title_version));
+    CheckNextendoGameVersion(
+        program_id, is_booted_program ? std::nullopt : std::optional{std::move(title_version)});
 
     // Switch to record playtime for the running program
     if (play_time_manager)
@@ -7127,7 +7410,11 @@ void MainWindow::UpdateWindowTitle(std::string_view title_name, std::string_view
     if (title_name.empty()) {
         setWindowTitle(QString::fromStdString(window_title));
     } else {
-        running_title_bar->SetGameTitle(QString::fromUtf8(title_name.data(), title_name.size()));
+        current_game_version = QString::fromUtf8(title_version.data(), title_version.size());
+        running_title_bar->SetGameTitle(current_game_version.isEmpty()
+                                           ? current_game_title
+                                           : tr("%1 · %2")
+                                                 .arg(current_game_title, current_game_version));
         const auto run_title = [window_title, title_name, title_version, gpu_vendor]() {
             if (title_version.empty()) {
                 return fmt::format("{} | {} | {}", window_title, title_name, gpu_vendor);
@@ -7693,8 +7980,8 @@ void MainWindow::SetFirmwareVersion() {
     ui->menu_Applets->setEnabled(true);
     ui->menu_Create_Shortcuts->setEnabled(true);
 
-    const std::string display_version(firmware_data.display_version.data());
-    const std::string display_title(firmware_data.display_title.data());
+    const std::string display_version = firmware_data.DisplayVersion();
+    const std::string display_title = firmware_data.DisplayTitle();
 
     LOG_INFO(Frontend, "Installed firmware: {}", display_version);
 
@@ -8074,20 +8361,6 @@ void MainWindow::RequestGameExit() {
     QtCommon::system->GetAppletManager().RequestExit();
 }
 
-static void AdjustLinkColor() {
-    QPalette new_pal(qApp->palette());
-
-    if (UISettings::IsLichiiTheme())
-        new_pal.setColor(QPalette::Link, Spotlight::Color::AccentLight());
-    else if (UISettings::IsDarkTheme())
-        new_pal.setColor(QPalette::Link, QColor(0, 190, 255, 255));
-    else
-        new_pal.setColor(QPalette::Link, QColor(0, 140, 200, 255));
-
-    if (qApp->palette().color(QPalette::Link) != new_pal.color(QPalette::Link))
-        qApp->setPalette(new_pal);
-}
-
 // Spotlight styles most widgets through its stylesheet; the palette covers what Qt draws
 // without one: item view text, disabled text, links and the native parts of dialogs.
 static QPalette LichiiPalette() {
@@ -8120,7 +8393,7 @@ static QPalette LichiiPalette() {
 }
 
 void MainWindow::UpdateMenuIcons() {
-    const std::array<std::pair<QAction*, const char*>, 56> icons{{
+    const std::array<std::pair<QAction*, const char*>, 59> icons{{
         {ui->action_Install_File_NAND, "download"},
         {ui->action_Load_File, "file"},
         {ui->action_Load_Folder, "folder"},
@@ -8154,6 +8427,9 @@ void MainWindow::UpdateMenuIcons() {
         {ui->action_Firmware_From_ZIP, "archive"},
         {ui->action_Verify_installed_contents, "check"},
         {ui->action_Data_Manager, "hdd"},
+        {ui->action_Export_Settings, "share"},
+        {ui->action_Import_Settings, "download"},
+        {ui->action_Undo_Settings_Import, "restart"},
         {ui->action_Mod_Store, "puzzle"},
         {ui->menu_cabinet_applet->menuAction(), "star"},
         {ui->menu_Applets->menuAction(), "apps"},
@@ -8182,71 +8458,26 @@ void MainWindow::UpdateMenuIcons() {
         action->setIcon(MenuIcon(name));
     }
     ui->action_Open_Mods_Page->setIcon(
-        UISettings::IsLichiiTheme()
-            ? Spotlight::Icon(u"arrow-square-out", Spotlight::Color::MenuInk, 16)
-            : QIcon{});
+        Spotlight::Icon(u"arrow-square-out", Spotlight::Color::MenuInk, 16));
 }
 
 void MainWindow::UpdateUITheme() {
-    const QString default_theme = QString::fromUtf8(UISettings::themes[size_t(UISettings::default_theme)].second);
-    QString current_theme = QString::fromStdString(UISettings::values.theme);
-
-    if (current_theme.isEmpty())
-        current_theme = default_theme;
-
-    const bool light = current_theme == QLatin1String(Spotlight::LightTheme);
-    const bool spotlight = light || current_theme == QLatin1String(Spotlight::DarkTheme);
+    const bool light = UISettings::values.theme == Spotlight::LightTheme;
     Spotlight::SetLight(light);
-    if (spotlight) {
-        current_theme = QLatin1String(Spotlight::DarkTheme);
-    }
+    Spotlight::ApplyAppStyle(true);
+    qApp->setPalette(LichiiPalette());
+    qApp->setFont(Spotlight::Font(13));
 
-    static const QFont default_font = qApp->font();
-    static bool lichii_palette = false;
-    Spotlight::ApplyAppStyle(spotlight);
-    if (spotlight) {
-        qApp->setPalette(LichiiPalette());
-        qApp->setFont(Spotlight::Font(13));
-        lichii_palette = true;
-    } else if (lichii_palette) {
-        qApp->setPalette(QPalette());
-        qApp->setFont(default_font);
-        lichii_palette = false;
-    }
-
-#ifdef _WIN32
+    const QString current_theme = QLatin1String(Spotlight::DarkTheme);
     QIcon::setThemeName(current_theme);
-    AdjustLinkColor();
-#else
-    if (current_theme == QStringLiteral("default") || current_theme == QStringLiteral("colorful")) {
-        QIcon::setThemeName(current_theme == QStringLiteral("colorful") ? current_theme : startup_icon_theme);
-        QIcon::setThemeSearchPaths(QStringList(default_theme_paths));
-        if (isDarkMode()) {
-            current_theme = QStringLiteral("default_dark");
-        }
-    } else {
-        QIcon::setThemeName(current_theme);
-        QIcon::setThemeSearchPaths(QStringList(QStringLiteral(":/icons")));
-        AdjustLinkColor();
-    }
+#ifndef _WIN32
+    QIcon::setThemeSearchPaths(QStringList(QStringLiteral(":/icons")));
 #endif
 
-    if (current_theme != default_theme) {
-        QString theme_uri{QStringLiteral(":%1/style.qss").arg(current_theme)};
-        QFile f(theme_uri);
-        if (!f.open(QFile::ReadOnly | QFile::Text)) {
-            LOG_ERROR(Frontend, "Unable to open style \"{}\", fallback to the default theme",
-                      UISettings::values.theme);
-            current_theme = default_theme;
-        }
-    }
-
-    QString theme_uri{QStringLiteral(":%1/style.qss").arg(current_theme)};
-    QFile f(theme_uri);
+    QFile f(QStringLiteral(":%1/style.qss").arg(current_theme));
     if (f.open(QFile::ReadOnly | QFile::Text)) {
         QTextStream ts(&f);
-        const QString sheet = ts.readAll();
-        qApp->setStyleSheet(spotlight ? Spotlight::ResolveStyleSheet(sheet) : sheet);
+        qApp->setStyleSheet(Spotlight::ResolveStyleSheet(ts.readAll()));
     } else {
         LOG_ERROR(Frontend, "Unable to set style \"{}\", stylesheet file not found",
                   UISettings::values.theme);
@@ -8300,9 +8531,14 @@ void MainWindow::OnLanguageChanged(const QString& locale) {
         actions.at(i)->setText(GetTranslatedGameIconSize(i));
     }
 
+    const QString previous_title = windowTitle();
     ui->retranslateUi(this);
     multiplayer_state->retranslateUi();
-    UpdateWindowTitle();
+    if (emulation_running) {
+        setWindowTitle(previous_title);
+    } else {
+        UpdateWindowTitle();
+    }
     // The status bar's buttons are named in code, so retranslateUi leaves them as they were.
     UpdateStatusButtons();
 #ifdef HAS_RESHADE
@@ -8329,26 +8565,6 @@ void MainWindow::SetGamemodeEnabled(bool state) {
         else
             Common::FeralGamemode::Stop();
     }
-}
-
-void MainWindow::changeEvent(QEvent* event) {
-#ifdef __unix__
-    // PaletteChange event appears to only reach so far into the GUI, explicitly asking to
-    // UpdateUITheme is a decent work around
-    if (event->type() == QEvent::PaletteChange) {
-        const QPalette test_palette(qApp->palette());
-        const QString current_theme = QString::fromStdString(UISettings::values.theme);
-        // Keeping eye on QPalette::Window to avoid looping. QPalette::Text might be useful too
-        static QColor last_window_color;
-        const QColor window_color = test_palette.color(QPalette::Active, QPalette::Window);
-        if (last_window_color != window_color && (current_theme == QStringLiteral("default") ||
-                                                  current_theme == QStringLiteral("colorful"))) {
-            UpdateUITheme();
-        }
-        last_window_color = window_color;
-    }
-#endif // __unix__
-    QWidget::changeEvent(event);
 }
 
 Service::AM::FrontendAppletParameters MainWindow::ApplicationAppletParameters() {

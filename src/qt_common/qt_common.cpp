@@ -139,14 +139,6 @@ Core::Frontend::EmuWindow::WindowSystemInfo GetWindowSystemInfo(QWindow* window)
     return wsi;
 }
 
-const QString tr(const char* str) {
-    return rootObject->tr(str);
-}
-
-const QString tr(const std::string& str) {
-    return rootObject->tr(str.c_str());
-}
-
 static void LogRuntimes() {
 #ifdef _MSC_VER
     // It is possible that the name of the dll will change.
@@ -224,10 +216,10 @@ void Init(QWidget* root) {
     // initialization stuff
     Common::FS::CreateEdenPaths();
 
-    system->Initialize();
-
     Common::Log::Initialize();
     Common::Log::Start();
+
+    system->Initialize();
 #ifdef _WIN32
     Common::Windows::InstallCrashHandler(Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir));
 #endif

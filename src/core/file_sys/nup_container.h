@@ -36,6 +36,9 @@ struct NupDecompressCache;
 class NupContainer {
 public:
     static constexpr std::array<u8, 4> HeaderMagic{'N', 'U', 'P', 0x01};
+    static constexpr std::array<std::string_view, 3> EditionProgramPaths{"program1", "program/1",
+                                                                         "program/program1"};
+    static std::optional<u64> GetEditionProgramId(u64 title_id);
     /// Memory budget for decoded zstd members.
     static constexpr std::size_t DefaultCacheCap = 512 * 1024 * 1024;
 
@@ -72,7 +75,7 @@ public:
         std::size_t package_index;
         VirtualDir exefs;
         u64 program_id;
-        std::optional<u64> embedded_program_id;
+        std::string_view embedded_program_path{};
     };
 
     /// Quick magic check without a full parse.
@@ -119,6 +122,8 @@ public:
     VirtualDir GetRomFSDir(std::size_t package_index);
     VirtualDir GetPackageDir(std::size_t package_index);
     VirtualDir GetPackageSubdirectory(std::size_t package_index, std::string_view path);
+    std::optional<u32> FindPackageSubdirectoryIndex(std::size_t package_index,
+                                                    std::string_view path) const;
 
     /// Stream-hashes every member file against its stored SHA-256.
     Loader::ResultStatus VerifyIntegrity(
@@ -149,17 +154,20 @@ private:
         u8 codec{};
     };
 
+    struct ZstdProbeScratch;
     bool Parse();
     bool ParseMeta(PackageInfo& package);
     bool ValidateDirTree() const;
     /// With serve_stand_ins, a .zs member with no zstd header is served from a sound sibling.
-    void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins);
+    void BuildDirTree(u32 dir_index, VectorVfsDirectory& out, bool serve_stand_ins,
+                      ZstdProbeScratch& scratch);
     VirtualFile OpenFileAs(std::size_t file_index, const std::string& name);
     /// Whether a member starts with the zstd frame magic; nothing when it cannot be read.
-    std::optional<bool> HasZstdMagic(std::size_t file_index) const;
+    std::optional<bool> HasZstdMagic(std::size_t file_index, ZstdProbeScratch& scratch) const;
     /// A sound sibling to serve in place of a damaged .zs member, if any.
     std::optional<std::size_t> FindStandIn(std::size_t damaged,
-                                           std::span<const std::size_t> siblings) const;
+                                           std::span<const std::size_t> siblings,
+                                           ZstdProbeScratch& scratch) const;
     VirtualDir BuildPackageDir(u32 dir_index, bool serve_stand_ins);
     std::vector<u8> ReadExtentRaw(const FileNode& node) const;
 

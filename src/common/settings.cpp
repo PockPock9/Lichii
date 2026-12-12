@@ -252,6 +252,20 @@ bool IsNceEnabled() {
     return is_nce_enabled;
 }
 
+static std::optional<u16> gdbstub_launch_port;
+
+void SetGdbStubLaunchPort(u16 port) {
+    gdbstub_launch_port = port;
+}
+
+bool IsGdbStubEnabled() {
+    return gdbstub_launch_port.has_value() || values.use_gdbstub.GetValue();
+}
+
+u16 GdbStubPort() {
+    return gdbstub_launch_port.value_or(values.gdbstub_port.GetValue());
+}
+
 static u64 current_program_id = 0;
 
 void SetCurrentProgramID(u64 program_id) {
@@ -567,15 +581,31 @@ void ToggleSlowMode() {
 }
 
 CpuClock GuestCpuClock() {
-    return Common::Nextendo::GameOnlineEnabled() ? CpuClock::Normal : values.cpu_clock.GetValue();
+    return Common::Nextendo::GameOnlineSupported() ? CpuClock::Normal : values.cpu_clock.GetValue();
 }
 
 bool SyncCoreSpeedEnabled() {
-    return !Common::Nextendo::GameOnlineEnabled() && values.sync_core_speed.GetValue();
+    return !Common::Nextendo::GameOnlineSupported() && values.sync_core_speed.GetValue();
 }
 
 FramePacingMode HostFramePacingMode() {
     return OnlineSpeedLocked() ? FramePacingMode::Target_Auto : values.frame_pacing_mode.GetValue();
+}
+
+u32 HostFrameRateCap(bool switch_2) {
+    switch (HostFramePacingMode()) {
+    case FramePacingMode::Target_30:
+        return 30;
+    case FramePacingMode::Target_60:
+        return 60;
+    case FramePacingMode::Target_90:
+        return 90;
+    case FramePacingMode::Target_120:
+        return 120;
+    case FramePacingMode::Target_Auto:
+        break;
+    }
+    return switch_2 || OnlineSpeedLocked() ? 0 : values.fps_limit.GetValue();
 }
 
 bool IsOpenGL() {

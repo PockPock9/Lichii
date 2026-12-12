@@ -432,6 +432,27 @@ u32 NumDescriptors(const Descriptors& descriptors) {
     return num;
 }
 
+/// Vulkan graphics programs (Profile::separate_texture_arrays) keep sampled texture arrays of
+/// this size in descriptor set 1, numbered from 0 in program order across the stages, apart from
+/// every other binding in set 0. A large array is usually a title's whole texture table, the same
+/// for many draws (Kirby Air Riders binds four 1,024-element tables to most draws): its set is
+/// written once and bound again instead of being written into every draw's set.
+inline constexpr u32 SEPARATE_TEXTURE_ARRAY_MIN = 64;
+inline constexpr u32 SEPARATE_TEXTURE_ARRAY_MAX = 4096;
+
+[[nodiscard]] inline bool IsSeparateTextureArray(const TextureDescriptor& desc) noexcept {
+    return desc.count >= SEPARATE_TEXTURE_ARRAY_MIN && desc.count <= SEPARATE_TEXTURE_ARRAY_MAX;
+}
+
+/// Texture elements a program keeps in set 1 (zero when it keeps none there).
+[[nodiscard]] inline u32 NumSeparateTextureElements(const Info& info) noexcept {
+    u32 num{};
+    for (const auto& desc : info.texture_descriptors) {
+        num += IsSeparateTextureArray(desc) ? desc.count : 0;
+    }
+    return num;
+}
+
 
 /// Operations of a handle program, a stack machine over 32-bit words. Operands follow the
 /// operation code in the program; values are popped right operand first.
@@ -456,8 +477,9 @@ enum class HandleOp : u32 {
 template <typename ReadCbuf, typename ReadStorage>
 std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& read_cbuf,
                                          ReadStorage&& read_storage, u32 element = 0) {
-    std::array<u32, 64> stack{};
-    std::array<u32, 256> slots{};
+    std::array<u32, 64> stack;
+    std::array<u32, 256> slots;
+    std::array<u64, 4> written_slots{};
     size_t size = 0;
     const auto pop = [&]() -> u32 { return size > 0 ? stack[--size] : 0; };
     const auto push = [&](u32 value) {
@@ -492,12 +514,17 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
         }
         if (op == HandleOp::Tee) {
             const u32 slot = operand();
-            if (slot < slots.size() && size > 0) slots[slot] = stack[size - 1];
+            if (slot < slots.size() && size > 0) {
+                slots[slot] = stack[size - 1];
+                written_slots[slot >> 6] |= u64{1} << (slot & 63U);
+            }
             continue;
         }
         if (op == HandleOp::Load) {
             const u32 slot = operand();
-            push(slot < slots.size() ? slots[slot] : 0U);
+            const bool has =
+                slot < slots.size() && (written_slots[slot >> 6] & (u64{1} << (slot & 63U))) != 0;
+            push(has ? slots[slot] : 0U);
             continue;
         }
         if (op == HandleOp::Index) {
@@ -543,6 +570,68 @@ std::optional<u32> EvaluateHandleProgram(std::span<const u32> code, ReadCbuf&& r
     }
     if (size != 1) return std::nullopt;
     return stack[0];
+}
+
+/// Visits every constant-buffer access of a handle program: calls `on_cbuf(index, begin, end)`
+/// with `[offset, offset + 4)` for static Cbuf ops and `[0, ~0U)` for CbufDynamic ops.
+template <typename OnCbuf>
+inline void ForEachHandleProgramCbuf(std::span<const u32> code, OnCbuf&& on_cbuf) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Storage:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            if (pc + 1 < code.size()) {
+                const u32 index = code[pc];
+                const u32 offset = code[pc + 1];
+                on_cbuf(index, offset, offset + 4);
+            }
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            if (pc < code.size()) {
+                on_cbuf(code[pc], 0U, ~0U);
+            }
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
+}
+
+/// Visits every storage-buffer binding read by a handle program (`HandleOp::Storage`).
+template <typename OnStorage>
+inline void ForEachHandleProgramStorage(std::span<const u32> code, OnStorage&& on_storage) noexcept {
+    for (size_t pc = 0; pc < code.size();) {
+        const HandleOp op = static_cast<HandleOp>(code[pc++]);
+        switch (op) {
+        case HandleOp::Immediate:
+        case HandleOp::Tee:
+        case HandleOp::Load:
+            ++pc;
+            break;
+        case HandleOp::Storage:
+            if (pc < code.size()) {
+                on_storage(code[pc]);
+            }
+            ++pc;
+            break;
+        case HandleOp::Cbuf:
+            pc += 2;
+            break;
+        case HandleOp::CbufDynamic:
+            ++pc;
+            break;
+        default:
+            break;
+        }
+    }
 }
 
 } // namespace Shader

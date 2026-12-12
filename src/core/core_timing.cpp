@@ -11,11 +11,12 @@
 #include <string>
 #include <tuple>
 #include <vector>
-#include "common/cpu_features.h"
+#include <boost/container/small_vector.hpp>
 #include "common/cpu_features.h"
 #include "common/logging.h"
 #include "common/nextendo.h"
 #include "common/thread_cpu_clock.h"
+#include "common/uint128.h"
 
 #ifdef _WIN32
 #include "common/windows/timer_resolution.h"
@@ -58,7 +59,7 @@ static u32 ReadCntpctMode() {
 
 void CoreTiming::ConfigureInlineCntpct(bool supported) {
     const char* value = std::getenv("EDEN_NX2_JIT_INLINE_CNTPCT");
-    const bool enabled = value && value[0] == '1' && supported && is_multicore &&
+    const bool enabled = (value == nullptr || value[0] != '0') && supported && is_multicore &&
                          Common::g_wall_clock.IsNative();
     inline_cntpct_mode.store(enabled ? ReadCntpctMode() : InlineCntpctDisabled,
                              std::memory_order_relaxed);
@@ -145,6 +146,7 @@ struct CoreTiming::Event {
     u64 fifo_order;
     std::weak_ptr<EventType> type;
     s64 reschedule_time;
+    const EventType* type_ptr{};
     heap_t::handle_type handle{};
 
     // Sort by time, unless the times are the same, in which case sort by
@@ -176,6 +178,9 @@ void CoreTiming::Initialize(std::function<void()>&& on_thread_init_) {
             Common::SetCurrentThreadName("HostTiming");
             Common::SetCurrentThreadPriority(Common::ThreadPriority::VeryHigh);
             Common::SetCurrentThreadToPerformanceCores();
+            if (Settings::values.pin_gpu_threads.GetValue()) {
+                Common::PinCurrentThread(Common::PinnedRole::GuestCore);
+            }
             on_thread_init();
             has_started = true;
 
@@ -285,11 +290,78 @@ void CoreTiming::ScheduleEvent(std::chrono::nanoseconds ns_into_future,
         std::scoped_lock scope{basic_lock};
         const auto next_time{absolute_time ? ns_into_future : GetGlobalTimeNs() + ns_into_future};
 
-        auto h{event_queue.emplace(Event{next_time.count(), event_fifo_id++, event_type, 0})};
+        auto h{event_queue.emplace(
+            Event{next_time.count(), event_fifo_id++, event_type, 0, event_type.get()})};
         (*h).handle = h;
     }
 
     event.Set();
+}
+
+void CoreTiming::RescheduleEvent(std::chrono::nanoseconds ns_into_future,
+                                 const std::shared_ptr<EventType>& event_type, bool absolute_time) {
+    bool should_wake = true;
+    {
+        std::scoped_lock scope{basic_lock};
+        const auto next_time{absolute_time ? ns_into_future : GetGlobalTimeNs() + ns_into_future};
+        const s64 target_ns = next_time.count();
+        const EventType* const target_ptr = event_type.get();
+
+        event_type->sequence_number++;
+
+        bool updated = false;
+        s64 previous_time = (std::numeric_limits<s64>::max)();
+        std::optional<heap_t::handle_type> existing_handle;
+        for (auto itr = event_queue.begin(); itr != event_queue.end(); ++itr) {
+            if (itr->type_ptr == target_ptr) {
+                if (!existing_handle) {
+                    existing_handle = itr->handle;
+                    previous_time = itr->time;
+                } else {
+                    // Rare duplicate: fall back to erasing extras below.
+                    previous_time = (std::min)(previous_time, itr->time);
+                }
+            }
+        }
+        if (existing_handle) {
+            // Erase any extra duplicates if more than one existed.
+            for (auto itr = event_queue.begin(); itr != event_queue.end();) {
+                if (itr->type_ptr == target_ptr && itr->handle != *existing_handle) {
+                    const auto to_erase = itr->handle;
+                    ++itr;
+                    event_queue.erase(to_erase);
+                } else {
+                    ++itr;
+                }
+            }
+            const s64 prev_top = event_queue.top().time;
+            event_queue.update(
+                *existing_handle,
+                Event{target_ns, event_fifo_id++, event_type, 0, target_ptr, *existing_handle});
+            updated = true;
+            const bool within_margin =
+                prev_top >= (std::numeric_limits<s64>::max)() - HostWaitMargin::MaxMarginNs ||
+                target_ns < prev_top + HostWaitMargin::MaxMarginNs;
+            should_wake =
+                wait_set.load(std::memory_order_relaxed) || within_margin || target_ns < previous_time;
+        }
+        if (!updated) {
+            const bool was_empty = event_queue.empty();
+            const s64 prev_top =
+                was_empty ? (std::numeric_limits<s64>::max)() : event_queue.top().time;
+            auto h{event_queue.emplace(
+                Event{target_ns, event_fifo_id++, event_type, 0, target_ptr})};
+            (*h).handle = h;
+            const bool within_margin =
+                prev_top >= (std::numeric_limits<s64>::max)() - HostWaitMargin::MaxMarginNs ||
+                target_ns < prev_top + HostWaitMargin::MaxMarginNs;
+            should_wake = was_empty || wait_set.load(std::memory_order_relaxed) || within_margin;
+        }
+    }
+
+    if (should_wake) {
+        event.Set();
+    }
 }
 
 void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
@@ -300,8 +372,8 @@ void CoreTiming::ScheduleLoopingEvent(std::chrono::nanoseconds start_time,
         std::scoped_lock scope{basic_lock};
         const auto next_time{absolute_time ? start_time : GetGlobalTimeNs() + start_time};
 
-        auto h{event_queue.emplace(
-            Event{next_time.count(), event_fifo_id++, event_type, resched_time.count()})};
+        auto h{event_queue.emplace(Event{next_time.count(), event_fifo_id++, event_type,
+                                         resched_time.count(), event_type.get()})};
         (*h).handle = h;
     }
 
@@ -313,10 +385,10 @@ void CoreTiming::UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
     {
         std::scoped_lock lk{basic_lock};
 
-        std::vector<heap_t::handle_type> to_remove;
-        for (auto itr = event_queue.begin(); itr != event_queue.end(); itr++) {
-            const Event& e = *itr;
-            if (e.type.lock().get() == event_type.get()) {
+        const EventType* const target_ptr = event_type.get();
+        boost::container::small_vector<heap_t::handle_type, 8> to_remove;
+        for (auto itr = event_queue.begin(); itr != event_queue.end(); ++itr) {
+            if (itr->type_ptr == target_ptr) {
                 to_remove.push_back(itr->handle);
             }
         }
@@ -335,7 +407,8 @@ void CoreTiming::UnscheduleEvent(const std::shared_ptr<EventType>& event_type,
 }
 
 static u64 GetNextTickCount(u64 next_ticks) {
-    if (Settings::values.use_custom_cpu_ticks.GetValue() && !Common::Nextendo::GameOnlineEnabled()) {
+    if (Settings::values.use_custom_cpu_ticks.GetValue() &&
+        !Common::Nextendo::GameOnlineSupported()) {
         return Settings::values.cpu_ticks.GetValue();
     }
     return next_ticks;
@@ -356,7 +429,16 @@ void CoreTiming::ResetTicks() {
 }
 
 u64 CoreTiming::GetClockTicks() const {
+    return GetClockTicksIn(std::chrono::nanoseconds{0});
+}
+
+u64 CoreTiming::GetClockTicksIn(std::chrono::nanoseconds ahead) const {
     u64 fres = is_multicore ? Common::g_wall_clock.GetCNTPCT() : Common::g_wall_clock.CPUTickToGuestCNTPCT(cpu_ticks);
+    if (ahead.count() > 0) {
+        fres += Common::MultiplyAndDivide64(static_cast<u64>(ahead.count()),
+                                            Common::g_wall_clock.GetGuestCNTFRQ(),
+                                            1'000'000'000ULL);
+    }
     Settings::CpuClock clock;
     bool sync_core_speed;
 #if defined(ARCHITECTURE_x86_64)
@@ -448,7 +530,7 @@ CoreTiming::NextEvents CoreTiming::AdvanceEvents() {
                 }
 
                 event_queue.update(evt.handle, Event{next_time, event_fifo_id++, evt.type,
-                                                     next_schedule_time, evt.handle});
+                                                     next_schedule_time, evt.type_ptr, evt.handle});
             }
         } else {
             event_queue.pop();

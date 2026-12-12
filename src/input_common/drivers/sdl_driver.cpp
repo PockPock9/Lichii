@@ -621,6 +621,9 @@ public:
             std::scoped_lock lock{mutex};
             last_motion_update = 0;
             motion_error_count = 0;
+            // A new connection (or none) is tested for vibration again.
+            is_vibration_tested = false;
+            has_vibration = false;
             motion_restart_threshold = InitialMotionRestartThreshold;
         }
         sdl_joystick.reset(joystick);
@@ -1102,9 +1105,9 @@ void SDLDriver::CloseJoysticks() {
 }
 
 SDLDriver::SDLDriver(std::string input_engine_) : InputEngine(std::move(input_engine_)) {
-    // Set our application name. Currently passed to DBus by SDL and visible to the user through
-    // their desktop environment.
-    SDL_SetHint(SDL_HINT_APP_NAME, "Eden");
+    // Set our application name. Passed to DBus by SDL and visible to the user through their
+    // desktop environment, and read by the audio backends to name the audio stream.
+    SDL_SetHint(SDL_HINT_APP_NAME, "Lichii");
 
     // Disable raw input. When enabled this setting causes SDL to die when a web applet opens
     SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, Settings::values.enable_raw_input ? "1" : "0");
@@ -1274,6 +1277,21 @@ Common::Input::DriverResult SDLDriver::SetVibration(
 bool SDLDriver::IsVibrationEnabled(const PadIdentifier& identifier) {
     const auto joystick =
         GetSDLJoystickByGUID(identifier.guid.RawString(), static_cast<int>(identifier.port));
+    if (!joystick) {
+        return false;
+    }
+    // SDL knows whether the pad has rumble motors. The test below can't tell: with no motor, its
+    // zero-strength stop may succeed without reaching the driver.
+    // An unplugged pad keeps its wrapper, without a handle: it can't vibrate now.
+    SDL_Joystick* const sdl_joystick = joystick->GetSDLJoystick();
+    if (sdl_joystick == nullptr) {
+        return false;
+    }
+    if (!SDL_GetBooleanProperty(SDL_GetJoystickProperties(sdl_joystick),
+                                SDL_PROP_JOYSTICK_CAP_RUMBLE_BOOLEAN, false)) {
+        joystick->EnableVibration(false);
+        return false;
+    }
 
     static constexpr Common::Input::VibrationStatus test_vibration{
         .low_amplitude = 1.0f / 0xFFFF,

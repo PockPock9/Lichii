@@ -232,6 +232,27 @@ ResultStatus AppLoader_NSP::ReadProgramIds(std::vector<u64>& out_program_ids) {
     return ResultStatus::Success;
 }
 
+ResultStatus AppLoader_NSP::ReadDisplayVersion(std::string& version) {
+    if (nsp->IsExtractedType() && secondary_loader) {
+        return secondary_loader->ReadDisplayVersion(version);
+    }
+    const auto control = nsp->GetNCA(FileSys::GetBaseTitleID(nsp->GetProgramTitleID()),
+                                     FileSys::ContentRecordType::Control);
+    if (control) {
+        const auto metadata = FileSys::PatchManager::ParseControlRomFS(control->GetRomFS());
+        if (metadata.first) {
+            version = metadata.first->GetVersionString();
+            return ResultStatus::Success;
+        }
+    }
+    return ResultStatus::ErrorNoControl;
+}
+
+bool AppLoader_NSP::BootsInstalledUpdate() const {
+    // An extracted NSP loads its own ExeFS without the installed update.
+    return !nsp->IsExtractedType();
+}
+
 std::optional<u64> AppLoader_NSP::ReadSwitch2ProgramId(u64 program_id) const {
     if (file->GetName().ends_with(".xcz")) {
         return AppLoader::ReadSwitch2ProgramId(program_id);
