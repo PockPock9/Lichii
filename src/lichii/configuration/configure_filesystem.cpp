@@ -187,6 +187,7 @@ void ConfigureFilesystem::BuildSaveSync() {
     grid->addWidget(google_client_secret, 4, 1, 1, 2);
 
     google_status = new QLabel(save_sync_group);
+    google_status->setWordWrap(true);
     grid->addWidget(google_status, 5, 0, 1, 2);
     google_sign_in = new QPushButton(save_sync_group);
     grid->addWidget(google_sign_in, 5, 2);
@@ -318,7 +319,12 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
     } else if (busy) {
         google_status->setText(tr("Signing out..."));
     } else if (SaveSync::GoogleDrive::IsSignedIn()) {
-        google_status->setText(tr("Signed in to Google Drive."));
+        const auto email = SaveSync::GoogleDrive::AccountEmail();
+        google_status->setText(email.empty()
+                                   ? tr("Signed in to Google Drive.")
+                                   : tr("Signed in to Google Drive as %1. Sign in with the same "
+                                        "account on your other devices.")
+                                         .arg(QString::fromStdString(email)));
         google_sign_in->setText(tr("Sign out"));
     } else {
         google_status->setText(tr("Not signed in."));

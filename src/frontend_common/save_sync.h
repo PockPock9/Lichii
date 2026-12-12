@@ -64,6 +64,10 @@ struct Summary {
     std::string first_error;
     /// The store could not even list its saves (offline, signed out...).
     bool store_failed{};
+    /// Saves the store holds, and where it is (Store::Where): another device's saves only show
+    /// up here when both use the same folder or Google account.
+    int in_store{};
+    std::string where;
 };
 
 /// Syncs every game with a save on this device for the user, or in the store, one after the

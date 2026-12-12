@@ -194,6 +194,10 @@ StoreResult FolderStore::List(std::vector<u64>& title_ids) {
     return {};
 }
 
+std::string FolderStore::Where() const {
+    return FS::PathToUTF8String(root);
+}
+
 // ---------------------------------------------------------------------------------------------
 // Google Drive store
 
@@ -213,23 +217,30 @@ std::filesystem::path TokenPath() {
 
 std::mutex token_file_mutex;
 
-std::string LoadRefreshToken() {
+/// A string field of the token file, empty when missing.
+std::string LoadTokenField(const char* field) {
     std::scoped_lock lock{token_file_mutex};
     std::string text;
     if (!ReadWholeFile(TokenPath(), text)) {
         return {};
     }
     const auto json = nlohmann::json::parse(text, nullptr, false);
-    if (!json.is_object() || !json.contains("refresh_token") ||
-        !json["refresh_token"].is_string()) {
+    if (!json.is_object() || !json.contains(field) || !json[field].is_string()) {
         return {};
     }
-    return json["refresh_token"].get<std::string>();
+    return json[field].get<std::string>();
 }
 
-bool StoreRefreshToken(const std::string& refresh_token) {
+std::string LoadRefreshToken() {
+    return LoadTokenField("refresh_token");
+}
+
+bool StoreRefreshToken(const std::string& refresh_token, const std::string& email) {
     std::scoped_lock lock{token_file_mutex};
-    const nlohmann::json json{{"refresh_token", refresh_token}};
+    nlohmann::json json{{"refresh_token", refresh_token}};
+    if (!email.empty()) {
+        json["email"] = email;
+    }
     if (!WriteFileAtomic(TokenPath(), json.dump())) {
         return false;
     }
@@ -303,6 +314,23 @@ std::string DescribeFailure(const httplib::Result& result, std::string_view acti
         return fmt::format("Google refused to {} (HTTP {}).", action, result->status);
     }
     return fmt::format("Google refused to {} (HTTP {}): {}", action, result->status, detail);
+}
+
+/// The account's email from Drive (drive.appdata may read it), or empty when Google won't say.
+std::string FetchAccountEmail(const std::string& access_token) {
+    auto client = MakeClient(ApiHost, TimeoutSeconds);
+    const auto result = client.Get("/drive/v3/about?fields=user(emailAddress)",
+                                   httplib::Headers{{"Authorization", "Bearer " + access_token}});
+    if (!result || result->status != 200) {
+        LOG_WARNING(Frontend, "Save sync could not look up the Google account: {}",
+                    DescribeFailure(result, "name the account"));
+        return {};
+    }
+    const auto json = nlohmann::json::parse(result->body, nullptr, false);
+    if (!json.is_object() || !json.contains("user") || !json["user"].is_object()) {
+        return {};
+    }
+    return json["user"].value("emailAddress", std::string{});
 }
 
 bool IsInvalidGrant(const httplib::Result& result) {
@@ -499,7 +527,22 @@ StoreResult GoogleDriveStore::List(std::vector<u64>& title_ids) {
         }
         page_token = json.value("nextPageToken", std::string{});
     } while (!page_token.empty());
+
+    // Sign-ins from before the account was recorded: look it up once, so Settings can show it.
+    if (GoogleDrive::AccountEmail().empty()) {
+        if (const auto email = FetchAccountEmail(access_token); !email.empty()) {
+            const auto refresh_token = LoadRefreshToken();
+            if (!refresh_token.empty()) {
+                StoreRefreshToken(refresh_token, email);
+            }
+        }
+    }
     return {};
+}
+
+std::string GoogleDriveStore::Where() const {
+    const auto email = GoogleDrive::AccountEmail();
+    return email.empty() ? std::string{"Google Drive"} : fmt::format("Google Drive ({})", email);
 }
 
 namespace GoogleDrive {
@@ -512,7 +555,7 @@ bool HasCustomClient() {
 } // namespace
 
 bool HasBuiltInClient() {
-    return *BuiltIn::GoogleClientId != ' ' && *BuiltIn::GoogleClientSecret != ' ';
+    return *BuiltIn::GoogleClientId != '\0' && *BuiltIn::GoogleClientSecret != '\0';
 }
 
 std::string BuiltInClientId() {
@@ -535,6 +578,10 @@ std::string ClientSecret() {
 
 bool IsSignedIn() {
     return !LoadRefreshToken().empty();
+}
+
+std::string AccountEmail() {
+    return LoadTokenField("email");
 }
 
 StoreResult SignIn(const std::string& client_id, const std::string& client_secret,
@@ -647,7 +694,8 @@ StoreResult SignIn(const std::string& client_id, const std::string& client_secre
         return StoreResult::Fail("Google Drive access was not granted. Allow Lichii to see its "
                                  "own configuration data when Google asks.");
     }
-    if (!StoreRefreshToken(json["refresh_token"].get<std::string>())) {
+    const auto email = FetchAccountEmail(json.value("access_token", std::string{}));
+    if (!StoreRefreshToken(json["refresh_token"].get<std::string>(), email)) {
         return StoreResult::Fail("Lichii could not store the Google Drive sign-in.");
     }
     LOG_INFO(Frontend, "Signed in to Google Drive for save sync");

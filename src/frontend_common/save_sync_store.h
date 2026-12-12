@@ -49,6 +49,8 @@ public:
     virtual StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) = 0;
     /// Every game that has a synced save.
     virtual StoreResult List(std::vector<u64>& title_ids) = 0;
+    /// Where the saves are, for the UI: the folder, or the Google account.
+    virtual std::string Where() const = 0;
 };
 
 /// Stores saves as files in a folder that a sync app keeps the same across devices.
@@ -60,6 +62,7 @@ public:
     StoreResult Download(u64 title_id, std::string& blob) override;
     StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) override;
     StoreResult List(std::vector<u64>& title_ids) override;
+    std::string Where() const override;
 
 private:
     std::filesystem::path root;
@@ -75,6 +78,7 @@ public:
     StoreResult Download(u64 title_id, std::string& blob) override;
     StoreResult Upload(u64 title_id, const RemoteMeta& meta, const std::string& blob) override;
     StoreResult List(std::vector<u64>& title_ids) override;
+    std::string Where() const override;
 
 private:
     StoreResult EnsureAccessToken();
@@ -101,6 +105,10 @@ std::string ClientSecret();
 
 /// True when a refresh token from an earlier sign-in is stored on this device.
 bool IsSignedIn();
+
+/// The signed-in Google account's email, empty until Lichii has looked it up. Two devices sync
+/// only when both are signed in to the same account.
+std::string AccountEmail();
 
 /// Signs in through the browser (loopback redirect with PKCE) and stores the refresh token.
 /// open_url opens the consent page; stop cancels the wait for the browser's answer.

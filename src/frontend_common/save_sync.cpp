@@ -448,21 +448,32 @@ std::string DescribeSummary(const Summary& summary) {
     if (summary.failed > 0) {
         parts.push_back(fmt::format("{} failed: {}", summary.failed, summary.first_error));
     }
+    std::string text;
     if (parts.empty()) {
-        return "No saves to sync yet.";
+        text = "No saves to sync yet.";
+    } else {
+        text = "Saves: " + parts.front();
+        for (std::size_t i = 1; i < parts.size(); ++i) {
+            text += ", " + parts[i];
+        }
+        text += ".";
     }
-    std::string text = "Saves: " + parts.front();
-    for (std::size_t i = 1; i < parts.size(); ++i) {
-        text += ", " + parts[i];
+    if (!summary.where.empty()) {
+        text += fmt::format(" {} holds {} {}.", summary.where, summary.in_store,
+                            summary.in_store == 1 ? "save" : "saves");
     }
-    return text + ".";
+    return text;
 }
 
 Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
     Summary summary;
     std::vector<u64> remote;
-    if (auto listed = store.List(remote); !listed.ok) {
+    const auto listed = store.List(remote);
+    summary.where = store.Where();
+    summary.in_store = static_cast<int>(remote.size());
+    if (!listed.ok) {
         summary.store_failed = true;
+        summary.where.clear();
         summary.first_error = listed.error;
         LOG_WARNING(Frontend, "Save sync of every game failed: {}", listed.error);
         RecordStatus(DescribeSummary(summary), true);

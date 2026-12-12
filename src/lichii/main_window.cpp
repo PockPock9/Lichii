@@ -7700,6 +7700,35 @@ void MainWindow::SetFirmwareVersion() {
 
     firmware_action->setText(tr("Firmware: %1").arg(QString::fromStdString(display_version)));
     firmware_action->setToolTip(QString::fromStdString(display_title));
+
+    const auto missing_generation = FirmwareManager::FirmwareNeedsNewerKeys(*QtCommon::system);
+    if (!missing_generation) {
+        return;
+    }
+    LOG_WARNING(Frontend,
+                "prod.keys can't decrypt the installed firmware {} (key generation {}): games use "
+                "the built-in fonts and system data instead",
+                display_version, *missing_generation);
+    firmware_action->setText(
+        tr("Firmware: %1 (keys too old)").arg(QString::fromStdString(display_version)));
+    // Once per run: non-modal, so it never blocks an unattended launch.
+    static bool warned = false;
+    if (warned) {
+        return;
+    }
+    warned = true;
+    auto* box = new QMessageBox(
+        QMessageBox::Warning, tr("Decryption keys are older than the firmware"),
+        tr("Your prod.keys can't decrypt the installed firmware %1, so Lichii uses its built-in "
+           "fonts and system data instead. Games still run, but text can look wrong or "
+           "unreadable, for example in shop banners.\n\n"
+           "Install prod.keys dumped from a console on firmware %1 or newer (Tools > Install "
+           "Decryption Keys), or install the firmware that matches your keys.")
+            .arg(QString::fromStdString(display_version)),
+        QMessageBox::Ok, this);
+    box->setAttribute(Qt::WA_DeleteOnClose);
+    box->setWindowModality(Qt::NonModal);
+    box->show();
 }
 
 void MainWindow::UpdateOnlineSpeedLock() {
@@ -7872,7 +7901,10 @@ void MainWindow::StartSaveSyncAll() {
     connect(reporter, &QFutureWatcher<SaveSync::Summary>::finished, this, [this, reporter] {
         const auto summary = reporter->result();
         reporter->deleteLater();
-        LOG_INFO(Frontend, "Save sync of every game: {}", SaveSync::DescribeSummary(summary));
+        // The log leaves out where the saves are: it may name the Google account.
+        auto logged = summary;
+        logged.where = summary.in_store > 0 || !summary.where.empty() ? "The store" : "";
+        LOG_INFO(Frontend, "Save sync of every game: {}", SaveSync::DescribeSummary(logged));
         if (summary.store_failed || summary.failed > 0) {
             ShowSaveSyncProblem(QString::fromStdString(SaveSync::DescribeSummary(summary)));
         }
