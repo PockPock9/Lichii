@@ -247,6 +247,7 @@ static void KeepOnScreen(QWidget* window) {
 
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/service/acc/nextendo_id_token.h"
+#include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/hle/service/am/applet_manager.h"
 #include "core/hle/service/am/frontend/applet_web_browser_types.h"
@@ -8187,6 +8188,14 @@ void MainWindow::SyncSaveBeforeBoot(u64 title_id, const QString& title_name) {
     save_sync_title_id = title_id;
     save_sync_title_name = title_name;
     save_sync_user = *user;
+    save_sync_commits_seen = Service::FileSystem::SaveDataCommitCount();
+    save_sync_commits_sent = save_sync_commits_seen;
+    save_sync_sent_time = std::chrono::steady_clock::now();
+    if (!save_sync_play_timer.isActive()) {
+        connect(&save_sync_play_timer, &QTimer::timeout, this, &MainWindow::SyncSaveWhilePlaying,
+                Qt::UniqueConnection);
+        save_sync_play_timer.start(5000);
+    }
 
     if (result.outcome == SaveSync::Outcome::Failed) {
         LOG_WARNING(Frontend, "Save sync before {:016X} failed: {}", title_id, result.message);
@@ -8197,7 +8206,46 @@ void MainWindow::SyncSaveBeforeBoot(u64 title_id, const QString& title_name) {
     }
 }
 
+void MainWindow::SyncSaveWhilePlaying() {
+    if (save_sync_title_id == 0 || !emulation_running ||
+        !Settings::values.save_sync_enabled.GetValue()) {
+        return;
+    }
+    using namespace std::chrono_literals;
+    const auto now = std::chrono::steady_clock::now();
+    const u64 commits = Service::FileSystem::SaveDataCommitCount();
+    if (commits != save_sync_commits_seen) {
+        // Still saving: wait until the game has been quiet for a while.
+        save_sync_commits_seen = commits;
+        save_sync_commit_time = now;
+        return;
+    }
+    if (commits == save_sync_commits_sent || now - save_sync_commit_time < 10s ||
+        now - save_sync_sent_time < 60s || save_sync_watcher.isRunning()) {
+        return;
+    }
+    std::string error;
+    std::shared_ptr<SaveSync::Store> store = SaveSync::MakeConfiguredStore(error);
+    if (!store) {
+        return;
+    }
+    save_sync_commits_sent = commits;
+    save_sync_sent_time = now;
+    // Without a choice this only sends this device's save: nothing is replaced while playing.
+    // The sync when the game stops sends the final save and asks about any other device's.
+    auto future = QtConcurrent::run([store, title_id = save_sync_title_id,
+                                     user = save_sync_user] {
+        const auto result = SaveSync::SyncTitle(*store, title_id, user);
+        if (result.outcome == SaveSync::Outcome::Failed) {
+            LOG_WARNING(Frontend, "Save sync while playing {:016X} failed: {}", title_id,
+                        result.message);
+        }
+    });
+    save_sync_watcher.setFuture(future);
+}
+
 void MainWindow::SyncSaveAfterStop() {
+    save_sync_play_timer.stop();
     SaveSync::SetRunningTitle(0);
     const auto title_id = std::exchange(save_sync_title_id, 0);
     if (title_id == 0 || !Settings::values.save_sync_enabled.GetValue()) {

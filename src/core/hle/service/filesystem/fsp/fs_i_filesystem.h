@@ -60,6 +60,11 @@ public:
 private:
     std::unique_ptr<FileSys::Fsa::IFileSystem> backend;
     SizeGetter size_getter;
+    bool counts_commits;
 };
+
+/// How many times games have committed save data since Lichii started. A frontend that syncs
+/// saves watches it to send a save once the game has finished writing it.
+u64 SaveDataCommitCount();
 
 } // namespace Service::FileSystem

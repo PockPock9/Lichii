@@ -595,6 +595,8 @@ private:
     /// Asks the player whether another device's save should replace this one's.
     SaveSync::Choice AskSaveSyncChoice(const SaveSync::Offer& offer, const QString& title_name,
                                        bool before_play);
+    /// While a game runs: sends its save once the game has committed it and gone quiet.
+    void SyncSaveWhilePlaying();
     /// Waits for a background save upload, so closing Lichii or starting a game can't cut it off.
     void WaitForSaveSync();
     /// Syncs every game's save in the background: at startup and after Settings closes, so
@@ -611,6 +613,12 @@ private:
     // The game and profile whose save is synced when the running game stops; 0 when none.
     u64 save_sync_title_id{};
     QString save_sync_title_name;
+    QTimer save_sync_play_timer;
+    /// Save commits last seen and last sent, and when each happened.
+    u64 save_sync_commits_seen{};
+    u64 save_sync_commits_sent{};
+    std::chrono::steady_clock::time_point save_sync_commit_time{};
+    std::chrono::steady_clock::time_point save_sync_sent_time{};
     Common::UUID save_sync_user{};
     QFutureWatcher<void> save_sync_watcher;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
