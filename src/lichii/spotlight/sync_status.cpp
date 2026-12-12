@@ -194,6 +194,9 @@ SyncCard::SyncCard(QWidget* parent)
     : QWidget(parent), badge(new SyncBadge(40, this)), title(new QLabel(this)),
       detail(new QLabel(this)) {
     setAttribute(Qt::WA_TranslucentBackground);
+    // Titles and details can hold game and device names: never interpret them as markup.
+    title->setTextFormat(Qt::PlainText);
+    detail->setTextFormat(Qt::PlainText);
     title->setFont(Font(14, 600));
     detail->setFont(Font(12));
     detail->setWordWrap(true);

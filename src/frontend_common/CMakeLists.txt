@@ -38,6 +38,10 @@ create_target_directory_groups(frontend_common)
 target_link_libraries(frontend_common
     PUBLIC core SimpleIni::SimpleIni frozen::frozen-headers
     PRIVATE common Boost::headers)
+if (WIN32)
+    # Save sync keeps the Google sign-in encrypted with DPAPI.
+    target_link_libraries(frontend_common PRIVATE crypt32)
+endif()
 
 # Save sync's built-in Google OAuth client ("Desktop app" type), so players only click Sign in.
 # Never commit it: pass it at configure time, from the client JSON the Google Cloud console

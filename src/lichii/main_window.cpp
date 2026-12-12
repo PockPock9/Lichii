@@ -8125,6 +8125,12 @@ SaveSync::Choice MainWindow::AskSaveSyncChoice(const SaveSync::Offer& offer,
         keep_local = box.addButton(tr("Keep this computer's save"), QMessageBox::DestructiveRole);
         later = box.addButton(tr("Decide later"), QMessageBox::RejectRole);
     }
+    // Game and device names come from game files and other devices: show them as plain text.
+    for (const char* name : {"qt_msgbox_label", "qt_msgbox_informativelabel"}) {
+        if (auto* label = box.findChild<QLabel*>(QString::fromLatin1(name))) {
+            label->setTextFormat(Qt::PlainText);
+        }
+    }
     box.setDefaultButton(qobject_cast<QPushButton*>(use_remote));
     box.setEscapeButton(later);
     box.exec();

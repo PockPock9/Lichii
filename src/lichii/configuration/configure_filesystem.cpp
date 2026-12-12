@@ -194,6 +194,7 @@ void ConfigureFilesystem::BuildSaveSync() {
         badge = new Spotlight::SyncBadge(26, save_sync_group);
         label = new QLabel(save_sync_group);
         label->setWordWrap(true);
+        label->setTextFormat(Qt::PlainText);
         line->addWidget(badge, 0, Qt::AlignVCenter);
         line->addWidget(label, 1);
         grid->addLayout(line, row, 0, 1, 2);

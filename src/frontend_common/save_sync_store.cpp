@@ -15,6 +15,7 @@
 
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
+#include "common/hex_util.h"
 #include "common/httplib.h"
 #include "common/logging.h"
 #include "common/nextendo.h"
@@ -23,11 +24,19 @@
 #include "frontend_common/save_sync_store.h"
 #include "save_sync_client.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <dpapi.h>
+#endif
+
 namespace SaveSync {
 
 namespace {
 
 namespace FS = Common::FS;
+
+/// No save comes near this; it bounds what a damaged or hostile store can make Lichii load.
+constexpr std::size_t MaxSaveBytes = std::size_t{1} << 30;
 
 s64 NowMs() {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -69,11 +78,21 @@ bool ReadWholeFile(const std::filesystem::path& path, std::string& out) {
 
 /// Writes beside the target and renames over it, so a reader (or a sync app) never sees half a
 /// file.
-bool WriteFileAtomic(const std::filesystem::path& path, std::string_view data) {
+/// owner_only makes the file readable by its owner alone from before any data is in it.
+bool WriteFileAtomic(const std::filesystem::path& path, std::string_view data,
+                     bool owner_only = false) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
     auto temp = path;
     temp += ".tmp";
+    if (owner_only) {
+        std::filesystem::remove(temp, ec);
+        std::ofstream{temp, std::ios::binary | std::ios::trunc};
+        std::filesystem::permissions(temp,
+                                     std::filesystem::perms::owner_read |
+                                         std::filesystem::perms::owner_write,
+                                     std::filesystem::perm_options::replace, ec);
+    }
     {
         std::ofstream file{temp, std::ios::binary | std::ios::trunc};
         if (!file) {
@@ -90,6 +109,30 @@ bool WriteFileAtomic(const std::filesystem::path& path, std::string_view data) {
         return false;
     }
     return true;
+}
+
+/// Text another device or a server wrote, that the UI shows (device names, error codes): keep it
+/// short, one line, and free of markup characters.
+std::string CleanRemoteText(std::string_view name) {
+    std::string out;
+    for (const char c : name) {
+        const auto u = static_cast<unsigned char>(c);
+        if (u < 0x20 || u == 0x7f || c == '<' || c == '>' || c == '&' || c == '"') {
+            continue;
+        }
+        out += c;
+        if (out.size() >= 64) {
+            break;
+        }
+    }
+    // Don't end inside a UTF-8 sequence cut at the limit.
+    while (!out.empty() && (static_cast<unsigned char>(out.back()) & 0xC0) == 0x80) {
+        out.pop_back();
+    }
+    if (!out.empty() && static_cast<unsigned char>(out.back()) >= 0xC0) {
+        out.pop_back();
+    }
+    return out.empty() ? std::string{"another device"} : out;
 }
 
 nlohmann::json MetaToJson(const RemoteMeta& meta) {
@@ -113,7 +156,7 @@ std::optional<RemoteMeta> MetaFromJson(const nlohmann::json& json) {
         meta.modified_ms = 0;
     }
     if (const auto it = json.find("device"); it != json.end() && it->is_string()) {
-        meta.device = it->get<std::string>();
+        meta.device = CleanRemoteText(it->get<std::string>());
     }
     return meta;
 }
@@ -155,7 +198,12 @@ StoreResult FolderStore::GetMeta(u64 title_id, std::optional<RemoteMeta>& meta) 
 }
 
 StoreResult FolderStore::Download(u64 title_id, std::string& blob) {
-    if (!ReadWholeFile(root / (TitleName(title_id) + ".lsave"), blob)) {
+    const auto path = root / (TitleName(title_id) + ".lsave");
+    std::error_code ec;
+    if (const auto size = std::filesystem::file_size(path, ec); !ec && size > MaxSaveBytes) {
+        return StoreResult::Fail("The synced save is larger than Lichii accepts (1 GiB).");
+    }
+    if (!ReadWholeFile(path, blob)) {
         return StoreResult::Fail("Could not read the synced save.");
     }
     return {};
@@ -217,40 +265,98 @@ std::filesystem::path TokenPath() {
 
 std::mutex token_file_mutex;
 
+#ifdef _WIN32
+/// Encrypts with the Windows account's key (DPAPI): only this user on this computer can read it.
+std::optional<std::string> ProtectSecret(std::string_view plain) {
+    DATA_BLOB in{static_cast<DWORD>(plain.size()),
+                 reinterpret_cast<BYTE*>(const_cast<char*>(plain.data()))};
+    DATA_BLOB out{};
+    if (!CryptProtectData(&in, L"Lichii save sync", nullptr, nullptr, nullptr,
+                          CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        return std::nullopt;
+    }
+    std::string sealed = Common::HexToString(std::span<const u8>{out.pbData, out.cbData});
+    LocalFree(out.pbData);
+    return sealed;
+}
+
+std::optional<std::string> UnprotectSecret(std::string_view sealed_hex) {
+    auto sealed = Common::HexStringToVector(sealed_hex, false);
+    DATA_BLOB in{static_cast<DWORD>(sealed.size()), sealed.data()};
+    DATA_BLOB out{};
+    if (sealed.empty() || !CryptUnprotectData(&in, nullptr, nullptr, nullptr, nullptr,
+                                              CRYPTPROTECT_UI_FORBIDDEN, &out)) {
+        return std::nullopt;
+    }
+    std::string plain{reinterpret_cast<const char*>(out.pbData), out.cbData};
+    SecureZeroMemory(out.pbData, out.cbData);
+    LocalFree(out.pbData);
+    return plain;
+}
+#endif
+
+nlohmann::json LoadTokenJsonLocked() {
+    std::string text;
+    if (!ReadWholeFile(TokenPath(), text)) {
+        return nlohmann::json::object();
+    }
+    auto json = nlohmann::json::parse(text, nullptr, false);
+    return json.is_object() ? json : nlohmann::json::object();
+}
+
+/// Writes the token file readable by its owner only; on Windows the token is also encrypted.
+bool StoreTokenLocked(const std::string& refresh_token, const std::string& email) {
+    nlohmann::json json = nlohmann::json::object();
+#ifdef _WIN32
+    const auto sealed = ProtectSecret(refresh_token);
+    if (!sealed) {
+        LOG_ERROR(Frontend, "Save sync could not encrypt the Google sign-in");
+        return false;
+    }
+    json["protected_refresh_token"] = *sealed;
+#else
+    json["refresh_token"] = refresh_token;
+#endif
+    if (!email.empty()) {
+        json["email"] = email;
+    }
+    return WriteFileAtomic(TokenPath(), json.dump(), true);
+}
+
 /// A string field of the token file, empty when missing.
 std::string LoadTokenField(const char* field) {
     std::scoped_lock lock{token_file_mutex};
-    std::string text;
-    if (!ReadWholeFile(TokenPath(), text)) {
-        return {};
-    }
-    const auto json = nlohmann::json::parse(text, nullptr, false);
-    if (!json.is_object() || !json.contains(field) || !json[field].is_string()) {
-        return {};
-    }
-    return json[field].get<std::string>();
+    const auto json = LoadTokenJsonLocked();
+    const auto it = json.find(field);
+    return it != json.end() && it->is_string() ? it->get<std::string>() : std::string{};
 }
 
 std::string LoadRefreshToken() {
-    return LoadTokenField("refresh_token");
+    std::scoped_lock lock{token_file_mutex};
+    const auto json = LoadTokenJsonLocked();
+    const auto field = [&json](const char* name) {
+        const auto it = json.find(name);
+        return it != json.end() && it->is_string() ? it->get<std::string>() : std::string{};
+    };
+#ifdef _WIN32
+    if (const auto sealed = field("protected_refresh_token"); !sealed.empty()) {
+        // Another Windows account, or a copy from another computer, can't decrypt it.
+        return UnprotectSecret(sealed).value_or(std::string{});
+    }
+    // A sign-in stored before encryption: encrypt it now.
+    const auto plain = field("refresh_token");
+    if (!plain.empty()) {
+        StoreTokenLocked(plain, field("email"));
+    }
+    return plain;
+#else
+    return field("refresh_token");
+#endif
 }
 
 bool StoreRefreshToken(const std::string& refresh_token, const std::string& email) {
     std::scoped_lock lock{token_file_mutex};
-    nlohmann::json json{{"refresh_token", refresh_token}};
-    if (!email.empty()) {
-        json["email"] = email;
-    }
-    if (!WriteFileAtomic(TokenPath(), json.dump())) {
-        return false;
-    }
-    // Only the owner needs to read it; best effort, Windows keeps the profile folder private.
-    std::error_code ec;
-    std::filesystem::permissions(TokenPath(),
-                                 std::filesystem::perms::owner_read |
-                                     std::filesystem::perms::owner_write,
-                                 std::filesystem::perm_options::replace, ec);
-    return true;
+    return StoreTokenLocked(refresh_token, email);
 }
 
 void ForgetRefreshToken() {
@@ -331,6 +437,15 @@ std::string FetchAccountEmail(const std::string& access_token) {
         return {};
     }
     return json["user"].value("emailAddress", std::string{});
+}
+
+/// The sign-in page loads nothing and must not leak its URL (which held the code) or be cached.
+void SetPageHeaders(httplib::Response& response) {
+    response.set_header("Cache-Control", "no-store");
+    response.set_header("Referrer-Policy", "no-referrer");
+    response.set_header("X-Content-Type-Options", "nosniff");
+    response.set_header("Content-Security-Policy",
+                        "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'");
 }
 
 /// The page the browser shows when Google sends it back to Lichii.
@@ -493,12 +608,26 @@ StoreResult GoogleDriveStore::Download(u64 title_id, std::string& blob) {
     }
     auto client = MakeClient(ApiHost, TransferTimeoutSeconds);
     const httplib::Headers headers{{"Authorization", "Bearer " + access_token}};
-    const auto result =
-        client.Get(fmt::format("/drive/v3/files/{}?alt=media", PercentEncode(*file_id)), headers);
+    blob.clear();
+    bool too_large = false;
+    const auto result = client.Get(
+        fmt::format("/drive/v3/files/{}?alt=media", PercentEncode(*file_id)), headers,
+        [&](const char* data, std::size_t length) {
+            if (blob.size() + length > MaxSaveBytes) {
+                too_large = true;
+                return false;
+            }
+            blob.append(data, length);
+            return true;
+        });
+    if (too_large) {
+        blob.clear();
+        return StoreResult::Fail("The synced save is larger than Lichii accepts (1 GiB).");
+    }
     if (!result || result->status != 200) {
+        blob.clear();
         return StoreResult::Fail(DescribeFailure(result, "download the save"));
     }
-    blob = std::move(result->body);
     return {};
 }
 
@@ -532,7 +661,7 @@ StoreResult GoogleDriveStore::Upload(u64 title_id, const RemoteMeta& meta,
         return StoreResult::Fail(DescribeFailure(session, "start the save upload"));
     }
     const auto location = session->get_header_value("Location");
-    if (!location.starts_with(ApiHost)) {
+    if (!location.starts_with(fmt::format("{}/", ApiHost))) {
         return StoreResult::Fail("Google Drive sent an unexpected upload address.");
     }
 
@@ -676,9 +805,11 @@ StoreResult SignIn(const std::string& client_id, const std::string& client_secre
         std::scoped_lock lock{mutex};
         if (request.has_param("error")) {
             denied = request.get_param_value("error");
+            SetPageHeaders(response);
             response.set_content(SignInPage(false), "text/html; charset=utf-8");
         } else {
             code = request.get_param_value("code");
+            SetPageHeaders(response);
             response.set_content(SignInPage(true), "text/html; charset=utf-8");
         }
         cv.notify_all();
@@ -713,7 +844,7 @@ StoreResult SignIn(const std::string& client_id, const std::string& client_secre
         if (denied) {
             return StoreResult::Fail(*denied == "access_denied"
                                          ? "Google Drive access was declined."
-                                         : "Google sign-in failed: " + *denied);
+                                         : "Google sign-in failed: " + CleanRemoteText(*denied));
         }
         if (!code) {
             return StoreResult::Fail(stop.stop_requested() ? "Sign-in was cancelled."

@@ -169,7 +169,8 @@ bool AddDirectory(Snapshot& snapshot, const fs::path& dir, std::string_view pref
     }
     for (auto it = fs::recursive_directory_iterator{dir, ec};
          !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
-        if (!it->is_regular_file(ec)) {
+        // Links could point outside the save folder: only the save's own files are synced.
+        if (it->is_symlink(ec) || !it->is_regular_file(ec)) {
             continue;
         }
         const auto relative = fs::relative(it->path(), dir, ec);
