@@ -309,11 +309,15 @@ TEST_CASE("Save sync takes WebDAV addresses that keep the password safe", "[fron
     for (const auto* local : {"http://192.168.1.20:5005/home", "http://10.0.0.2/",
                               "http://172.20.1.1/", "http://localhost:8080/",
                               "http://diskstation:5005/", "http://nas.local/",
-                              "http://[fd12::5]:8080/", "http://127.0.0.1/"}) {
+                              "http://[fd12::5]:8080/", "http://127.0.0.1/",
+                              "http://cafe/", "http://my-nas:5005/", "http://169.254.1.2/"}) {
         INFO(local);
         REQUIRE(ParseAddress(local, error).has_value());
     }
     for (const auto* bad : {"http://cloud.example.com/", "http://8.8.8.8/", "http://172.32.0.1/",
+                            "http://134744072/", "http://0x08080808/", "http://010.0.0.1/",
+                            "http://192.168.1.1.evil.com/", "http://10.0.0.1x/",
+                            "http://[2001:db8::1]/", "http://nas.local.evil.com/",
                             "ftp://nas.local/", "nas.local/dav", "https://user:pw@host/",
                             "https://", "https://host:99999/", "https://host/a/%2E%2E/b"}) {
         INFO(bad);
@@ -379,4 +383,83 @@ TEST_CASE("Save sync moves a save between devices through a WebDAV server", "[.]
     REQUIRE(mac.Sync(store, Choice::UseRemote).outcome == Outcome::Downloaded);
     REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-1");
     REQUIRE(ReadText(mac.AccountSave() / "sub dir" / "slot 2.dat") == "slot");
+}
+
+// Runs against scratch/evil_webdav.py only when it is named, for example:
+//   LICHII_WEBDAV_EVIL_URL=http://127.0.0.1:8766 tests "[webdav-evil]"
+TEST_CASE("Save sync stays safe against a misbehaving WebDAV server", "[.][webdav-evil]") {
+    const char* base = std::getenv("LICHII_WEBDAV_EVIL_URL");
+    if (base == nullptr) {
+        SKIP("LICHII_WEBDAV_EVIL_URL is not set");
+    }
+    const auto store = [base](std::string_view mode) {
+        std::string error;
+        const auto address =
+            SaveSync::WebDav::ParseAddress(fmt::format("{}/{}/", base, mode), error);
+        REQUIRE(address.has_value());
+        return SaveSync::WebDavStore{address->origin, address->path, "kim", "pw"};
+    };
+    const auto contains = [](const std::string& text, std::string_view part) {
+        INFO(text);
+        return text.find(part) != std::string::npos;
+    };
+    std::optional<SaveSync::RemoteMeta> meta;
+    std::vector<u64> titles;
+
+    // Redirects are reported, never followed.
+    auto redirect = store("redirect");
+    auto result = redirect.GetMeta(TitleId, meta);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(contains(result.error, "another address"));
+    REQUIRE_FALSE(redirect.List(titles).ok);
+    REQUIRE_FALSE(redirect.Upload(TitleId, {"h", 1, "pc"}, "data").ok);
+
+    // Oversized replies are cut off, not held in memory.
+    auto huge = store("huge");
+    REQUIRE_FALSE(huge.GetMeta(TitleId, meta).ok);
+    REQUIRE_FALSE(meta.has_value());
+    REQUIRE_FALSE(huge.List(titles).ok);
+    REQUIRE(titles.empty());
+
+    // A missing parent folder says so.
+    auto noparent = store("noparent");
+    result = noparent.Upload(TitleId, {"h", 1, "pc"}, "data");
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(contains(result.error, "doesn't exist"));
+
+    // Damaged information is refused.
+    auto damaged = store("damaged");
+    result = damaged.GetMeta(TitleId, meta);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(contains(result.error, "damaged"));
+
+    // Another device's name is cleaned before the UI shows it.
+    auto device = store("device");
+    REQUIRE(device.GetMeta(TitleId, meta).ok);
+    REQUIRE(meta.has_value());
+    REQUIRE(meta->device.size() <= 64);
+    REQUIRE(meta->device.find_first_of("<>\n\x07") == std::string::npos);
+
+    // Only well-formed save names are taken from a listing, each once.
+    auto badxml = store("badxml");
+    REQUIRE(badxml.List(titles).ok);
+    REQUIRE(titles == std::vector<u64>{0x0100ABCD12340000, 0x0100ABCD12340001,
+                                       0x0100ABCD12340002});
+
+    // A refused password is named as such.
+    auto auth = store("auth");
+    result = auth.GetMeta(TitleId, meta);
+    REQUIRE_FALSE(result.ok);
+    REQUIRE(contains(result.error, "user name or password"));
+
+    // A server whose certificate isn't trusted never gets a request, so never the password.
+    if (const char* tls = std::getenv("LICHII_WEBDAV_UNTRUSTED_URL")) {
+        std::string error;
+        const auto address = SaveSync::WebDav::ParseAddress(tls, error);
+        REQUIRE(address.has_value());
+        SaveSync::WebDavStore untrusted{address->origin, address->path, "kim", "pw"};
+        result = untrusted.GetMeta(TitleId, meta);
+        REQUIRE_FALSE(result.ok);
+        REQUIRE(contains(result.error, "certificate"));
+    }
 }

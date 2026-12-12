@@ -1006,6 +1006,10 @@ bool IsLocalHost(std::string host) {
     while (numeric && index < 4) {
         const auto end = host.find('.', start);
         const auto part = host.substr(start, end == std::string::npos ? end : end - start);
+        // "010" may be read as octal (8): such an address can't be trusted to be private.
+        if (part.size() > 1 && part.front() == '0') {
+            return false;
+        }
         if (part.empty() || part.size() > 3 ||
             !std::all_of(part.begin(), part.end(),
                          [](char c) { return std::isdigit(static_cast<unsigned char>(c)); })) {
@@ -1023,19 +1027,24 @@ bool IsLocalHost(std::string host) {
         return a == 127 || a == 10 || (a == 172 && b >= 16 && b <= 31) ||
                (a == 192 && b == 168) || (a == 169 && b == 254);
     }
-    return host.find('.') == std::string::npos;
+    // A single-label name: a device on the home network ("diskstation"). Never a number in
+    // disguise: "134744072" and "0x08080808" are both 8.8.8.8 to the resolver, and every such
+    // form starts with a digit.
+    return !host.empty() && host.find('.') == std::string::npos &&
+           !std::isdigit(static_cast<unsigned char>(host.front()));
 }
 
 std::string DescribeWebDavFailure(const httplib::Result& result, std::string_view action) {
-    if (!result) {
-        return fmt::format("Could not reach the WebDAV server to {} ({}).", action,
-                           httplib::to_string(result.error()));
-    }
+    // A refused certificate ends the request before any reply: check for it first.
     if (result.error() == httplib::Error::SSLServerVerification ||
         result.error() == httplib::Error::SSLServerHostnameVerification) {
         return "The WebDAV server's security certificate is not trusted by this computer, so "
                "Lichii won't send it your password. Give the server a certificate from a "
                "trusted authority (Let's Encrypt, or the NAS maker's own service).";
+    }
+    if (!result) {
+        return fmt::format("Could not reach the WebDAV server to {} ({}).", action,
+                           httplib::to_string(result.error()));
     }
     switch (result->status) {
     case 401:
