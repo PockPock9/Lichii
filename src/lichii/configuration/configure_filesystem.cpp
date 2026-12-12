@@ -62,7 +62,7 @@ ConfigureFilesystem::ConfigureFilesystem(QWidget* parent)
 }
 
 ConfigureFilesystem::~ConfigureFilesystem() {
-    webdav_watcher.waitForFinished();
+    // A running connection check holds only copies of what it needs: let it finish unwatched.
     // The sign-in owns copies of everything it uses; stop it waiting for the browser.
     if (google_sign_in_stop) {
         google_sign_in_stop->request_stop();
@@ -153,9 +153,12 @@ void ConfigureFilesystem::ApplySaveSyncSettings() {
     Settings::values.save_sync_webdav_url = webdav_url->text().trimmed().toStdString();
     Settings::values.save_sync_webdav_user = webdav_user->text().trimmed().toStdString();
     // The field shows nothing once a password is stored: a typed one replaces it, an empty
-    // field keeps it. Clearing the user name and password signs out.
+    // field keeps it. Clearing the user name signs out.
     if (!webdav_password->text().isEmpty()) {
-        const auto saved = SaveSync::WebDav::SavePassword(webdav_password->text().toStdString());
+        const auto saved = SaveSync::WebDav::SavePassword(
+            Settings::values.save_sync_webdav_url.GetValue(),
+            Settings::values.save_sync_webdav_user.GetValue(),
+            webdav_password->text().toStdString());
         webdav_password->clear();
         if (!saved.ok) {
             QMessageBox::warning(this, tr("WebDAV"), QString::fromStdString(saved.error));
@@ -374,7 +377,10 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
         widget->setVisible(webdav);
         widget->setEnabled(enabled && !checking);
     }
-    const bool has_password = SaveSync::WebDav::HasPassword();
+    const auto url = webdav_url->text().trimmed();
+    const bool has_password = SaveSync::WebDav::HasPassword(
+        url.toStdString(), webdav_user->text().trimmed().toStdString());
+    const bool unencrypted = url.startsWith(QStringLiteral("http://"), Qt::CaseInsensitive);
     webdav_password->setPlaceholderText(has_password ? tr("Saved. Type a new one to replace it.")
                                                      : QString{});
     if (checking) {
@@ -382,17 +388,21 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
         webdav_status->setText(tr("Connecting to the server..."));
     } else if (webdav_result && webdav_result->ok) {
         webdav_badge->SetState(Spotlight::SyncBadge::State::Done);
-        webdav_status->setText(tr("Connected. Use the same address and account on your other "
-                                  "devices."));
+        webdav_status->setText(
+            unencrypted ? tr("Connected, without encryption: fine on your home network only. "
+                             "Use the same address and account on your other devices.")
+                        : tr("Connected. Use the same address and account on your other "
+                             "devices."));
     } else if (webdav_result) {
         webdav_badge->SetState(Spotlight::SyncBadge::State::Problem);
         webdav_status->setText(QString::fromStdString(webdav_result->error));
     } else {
         webdav_badge->SetState(Spotlight::SyncBadge::State::Idle);
         webdav_status->setText(
-            has_password ? tr("Password saved on this computer.")
-                         : tr("Enter your server's WebDAV address. Nextcloud shows it under "
-                              "Files > Settings > WebDAV."));
+            url.isEmpty()  ? tr("Enter your server's WebDAV address. Nextcloud shows it under "
+                                "Files > Settings > WebDAV.")
+            : has_password ? tr("Password saved on this computer for this server.")
+                           : tr("Enter the password, then check the connection."));
     }
     // A build with its own Google client needs nothing but the sign-in; the client fields only
     // show without one, or when a client was already entered (it overrides the built-in).

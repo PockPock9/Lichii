@@ -914,14 +914,25 @@ std::filesystem::path WebDavSecretPath() {
 
 std::mutex webdav_secret_mutex;
 
-std::string LoadWebDavPassword() {
+/// Who a stored password is for: the server and the user name. The user name is not secret.
+std::string WebDavAccount(std::string_view origin, std::string_view user) {
+    std::string account{origin};
+    for (auto& c : account) {
+        c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    }
+    return fmt::format("{}\n{}", account, user);
+}
+
+/// The stored password, or empty when there is none or it was entered for another server or
+/// user name: a password is never sent anywhere but where it was typed for.
+std::string LoadWebDavPassword(std::string_view origin, std::string_view user) {
     std::scoped_lock lock{webdav_secret_mutex};
     std::string text;
     if (!ReadWholeFile(WebDavSecretPath(), text)) {
         return {};
     }
     const auto json = nlohmann::json::parse(text, nullptr, false);
-    if (!json.is_object()) {
+    if (!json.is_object() || json.value("account", std::string{}) != WebDavAccount(origin, user)) {
         return {};
     }
 #ifdef _WIN32
@@ -1020,9 +1031,17 @@ std::string DescribeWebDavFailure(const httplib::Result& result, std::string_vie
         return fmt::format("Could not reach the WebDAV server to {} ({}).", action,
                            httplib::to_string(result.error()));
     }
+    if (result.error() == httplib::Error::SSLServerVerification ||
+        result.error() == httplib::Error::SSLServerHostnameVerification) {
+        return "The WebDAV server's security certificate is not trusted by this computer, so "
+               "Lichii won't send it your password. Give the server a certificate from a "
+               "trusted authority (Let's Encrypt, or the NAS maker's own service).";
+    }
     switch (result->status) {
     case 401:
         return "The WebDAV server refused the user name or password.";
+    case 409:
+        return "The folder at the WebDAV address doesn't exist. Check the address in Settings.";
     case 403:
         return fmt::format("The WebDAV server does not allow Lichii to {}.", action);
     case 301:
@@ -1100,6 +1119,8 @@ httplib::Client MakeWebDavClient(const std::string& origin, const std::string& u
 }
 
 httplib::Result Propfind(httplib::Client& client, const std::string& path, int depth) {
+    // Listings arrive whole: cap them while reading, not after.
+    client.set_payload_max_length(MaxListingBytes);
     httplib::Request request;
     request.method = "PROPFIND";
     request.path = path;
@@ -1206,9 +1227,6 @@ StoreResult WebDavStore::List(std::vector<u64>& title_ids) {
     }
     if (!result || result->status != 207) {
         return StoreResult::Fail(DescribeWebDavFailure(result, "list synced saves"));
-    }
-    if (result->body.size() > MaxListingBytes) {
-        return StoreResult::Fail("The WebDAV server sent an unexpectedly large folder listing.");
     }
     folder_ready = true;
     for (const auto& name : ListedNames(result->body)) {
@@ -1319,13 +1337,22 @@ std::optional<Address> ParseAddress(std::string_view url, std::string& error) {
     return address;
 }
 
-bool HasPassword() {
-    return !LoadWebDavPassword().empty();
+bool HasPassword(const std::string& url, const std::string& user) {
+    std::string error;
+    const auto address = ParseAddress(url, error);
+    return address && !LoadWebDavPassword(address->origin, user).empty();
 }
 
-StoreResult SavePassword(const std::string& password) {
+StoreResult SavePassword(const std::string& url, const std::string& user,
+                         const std::string& password) {
+    std::string error;
+    const auto address = ParseAddress(url, error);
+    if (!address) {
+        return StoreResult::Fail(error.empty() ? "Enter the server address first." : error);
+    }
     std::scoped_lock lock{webdav_secret_mutex};
     nlohmann::json json = nlohmann::json::object();
+    json["account"] = WebDavAccount(address->origin, user);
 #ifdef _WIN32
     const auto sealed = ProtectSecret(password);
     if (!sealed) {
@@ -1353,9 +1380,9 @@ StoreResult TestConnection(const std::string& url, const std::string& user) {
     if (!address) {
         return StoreResult::Fail(error);
     }
-    const auto password = LoadWebDavPassword();
+    const auto password = LoadWebDavPassword(address->origin, user);
     if (!user.empty() && password.empty()) {
-        return StoreResult::Fail("Enter the password for this user name.");
+        return StoreResult::Fail("Enter the password for this server and user name.");
     }
     auto client = MakeWebDavClient(address->origin, user, password, TimeoutSeconds);
     const auto result = Propfind(client, address->path, 0);
@@ -1404,7 +1431,7 @@ std::unique_ptr<Store> MakeConfiguredStore(std::string& error) {
             return nullptr;
         }
         const auto& user = Settings::values.save_sync_webdav_user.GetValue();
-        auto password = LoadWebDavPassword();
+        auto password = LoadWebDavPassword(address->origin, user);
         if (!user.empty() && password.empty()) {
             error = "Enter the WebDAV password in Settings > Filesystem > Save Sync.";
             return nullptr;

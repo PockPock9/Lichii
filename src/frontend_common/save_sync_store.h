@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <filesystem>
 #include <functional>
 #include <memory>
@@ -143,7 +144,7 @@ private:
     std::string folder;
     std::string user;
     std::string password;
-    bool folder_ready{};
+    std::atomic_bool folder_ready{false};
 };
 
 namespace WebDav {
@@ -162,10 +163,12 @@ struct Address {
 /// readable to anyone in between. Sets error and returns nullopt when the address can't be used.
 std::optional<Address> ParseAddress(std::string_view url, std::string& error);
 
-/// True when a WebDAV password is stored on this device.
-bool HasPassword();
-/// Stores the password readable by this user only; on Windows it is also encrypted.
-StoreResult SavePassword(const std::string& password);
+/// True when a WebDAV password for this server and user name is stored on this device.
+bool HasPassword(const std::string& url, const std::string& user);
+/// Stores the password readable by this user only; on Windows it is also encrypted. It is tied
+/// to the server and user name: after either changes it is not sent until entered again.
+StoreResult SavePassword(const std::string& url, const std::string& user,
+                         const std::string& password);
 void ForgetPassword();
 
 /// Signs in with the stored password and reads the folder at the address, changing nothing on

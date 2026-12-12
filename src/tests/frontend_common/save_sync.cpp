@@ -323,6 +323,28 @@ TEST_CASE("Save sync takes WebDAV addresses that keep the password safe", "[fron
     }
 }
 
+TEST_CASE("Save sync sends a WebDAV password only where it was entered", "[frontend_common]") {
+    using namespace SaveSync::WebDav;
+    Sandbox sandbox;
+    const Device pc{sandbox.root / "pc"};
+    pc.Activate();
+    REQUIRE_FALSE(HasPassword("https://nas.example.com/dav", "kim"));
+    REQUIRE(SavePassword("https://NAS.example.com/dav/", "kim", "hunter2").ok);
+    REQUIRE(HasPassword("https://nas.example.com/other", "kim"));
+    REQUIRE_FALSE(HasPassword("https://evil.example.com/dav", "kim"));
+    REQUIRE_FALSE(HasPassword("https://nas.example.com:8443/dav", "kim"));
+    REQUIRE_FALSE(HasPassword("https://nas.example.com/dav", "lee"));
+    // Never stored in the clear on Windows.
+    const auto stored = ReadText(Common::FS::GetEdenPath(EdenPath::ConfigDir) /
+                                 "save_sync_webdav.json");
+#ifdef _WIN32
+    REQUIRE(stored.find("hunter2") == std::string::npos);
+#endif
+    REQUIRE_FALSE(SavePassword("http://cloud.example.com/", "kim", "x").ok);
+    ForgetPassword();
+    REQUIRE_FALSE(HasPassword("https://nas.example.com/dav", "kim"));
+}
+
 // Runs against a real server only when one is named, for example:
 //   LICHII_WEBDAV_TEST_URL=http://127.0.0.1:8765/dav tests "[webdav]"
 TEST_CASE("Save sync moves a save between devices through a WebDAV server", "[.][webdav]") {
