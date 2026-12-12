@@ -37,20 +37,51 @@ enum class Outcome {
     /// The store's copy could not be used yet (a sync app still copying it); local save kept.
     Skipped,
     Failed,
+    /// Another device's save would replace this one: the player decides (Result::offer).
+    NeedsChoice,
+};
+
+/// A save from another device that the player must accept before it replaces this one.
+struct Offer {
+    /// Both sides changed since they last matched (or never matched): taking either loses the
+    /// other's progress. False when only the other device's save changed.
+    bool conflict{};
+    /// This device has no save for the game yet.
+    bool local_empty{};
+    /// The device that uploaded the store's save.
+    std::string device;
+    /// Newest file times of the store's save and of this device's, in ms since the Unix epoch.
+    s64 remote_modified_ms{};
+    s64 local_modified_ms{};
+};
+
+/// The player's answer to an Offer.
+enum class Choice {
+    /// Replace this device's save with the store's. This device's save is backed up.
+    UseRemote,
+    /// Keep this device's save and upload it over the store's, which is backed up.
+    KeepLocal,
+    /// Change nothing now; the offer comes back at the next sync.
+    Later,
 };
 
 struct Result {
     Outcome outcome{Outcome::Failed};
-    /// What happened, for the log and the status bar.
+    /// What happened, for the log and the UI.
     std::string message;
-    /// Both sides changed since the last sync; the older side was backed up.
+    /// Both sides had changed; the side not kept was backed up.
     bool conflict{};
+    /// Set with Outcome::NeedsChoice.
+    std::optional<Offer> offer;
 };
 
-/// Brings this device's save for the game and the store's copy together: takes the store's
-/// when only it changed, sends this device's when only it changed, and when both changed keeps
-/// the newest and backs up the other. Thread safe; blocks on file and network I/O.
-Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user);
+/// Brings this device's save for the game and the store's copy together. Sends this device's
+/// save when only it changed. When the store's save would replace this device's (another device
+/// changed it, or both did), nothing changes without a choice: with none, the result is
+/// NeedsChoice with the offer to show; call again with the player's choice. Thread safe; blocks
+/// on file and network I/O.
+Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user,
+                 std::optional<Choice> choice = std::nullopt);
 
 /// What a sync of every game did.
 struct Summary {
@@ -60,6 +91,8 @@ struct Summary {
     int skipped{};
     int failed{};
     int conflicts{};
+    /// Saves from another device waiting for the player's choice when the game starts.
+    int needs_choice{};
     /// The first failure's message, for the UI; the log has them all.
     std::string first_error;
     /// The store could not even list its saves (offline, signed out...).

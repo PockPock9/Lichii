@@ -441,8 +441,12 @@ std::string DescribeSummary(const Summary& summary) {
     if (summary.skipped > 0) {
         parts.push_back(fmt::format("{} waiting for the sync app", summary.skipped));
     }
+    if (summary.needs_choice > 0) {
+        parts.push_back(fmt::format("{} from another device (start the game to choose)",
+                                    summary.needs_choice));
+    }
     if (summary.conflicts > 0) {
-        parts.push_back(fmt::format("{} changed on both devices (newest kept, other backed up)",
+        parts.push_back(fmt::format("{} changed on both devices (the other save backed up)",
                                     summary.conflicts));
     }
     if (summary.failed > 0) {
@@ -494,7 +498,7 @@ Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
             continue;
         }
         const auto result = SyncTitle(store, title_id, user);
-        summary.conflicts += result.conflict ? 1 : 0;
+        summary.conflicts += result.conflict && result.outcome != Outcome::NeedsChoice ? 1 : 0;
         switch (result.outcome) {
         case Outcome::Uploaded:
             ++summary.uploaded;
@@ -515,6 +519,9 @@ Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
             }
             LOG_WARNING(Frontend, "Save sync of {:016X} failed: {}", title_id, result.message);
             break;
+        case Outcome::NeedsChoice:
+            ++summary.needs_choice;
+            break;
         case Outcome::NoSave:
             break;
         }
@@ -523,7 +530,8 @@ Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
     return summary;
 }
 
-Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user);
+Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
+                       std::optional<Choice> choice);
 
 std::string HashSnapshot(const Snapshot& snapshot) {
     if (snapshot.Empty()) {
@@ -607,7 +615,8 @@ std::string DeviceName() {
     return "Unknown device";
 }
 
-Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user) {
+Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
+                       std::optional<Choice> choice) {
     std::scoped_lock lock{sync_mutex};
     const auto title = TitleName(title_id);
 
@@ -689,49 +698,60 @@ Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user) {
     if (!remote) {
         return upload("Save uploaded for the first time.", false);
     }
-    if (local->Empty()) {
-        return download(fmt::format("Save downloaded from {}.", remote->device), false);
-    }
     if (remote->hash == local_hash) {
         if (base != local_hash) {
             StoreBase(title_id, user, local_hash);
         }
         return {Outcome::UpToDate, "Save is up to date."};
     }
-    if (remote->hash == base) {
+    if (!local->Empty() && remote->hash == base) {
         return upload("Save uploaded.", false);
     }
-    if (local_hash == base) {
-        return download(fmt::format("Newer save downloaded from {}.", remote->device), false);
-    }
 
-    // Both changed since they last matched (or they never matched): the newest wins.
-    LOG_WARNING(Frontend,
-                "Save sync: {} changed here (modified {}) and on {} (modified {}); keeping the "
-                "newest",
-                title, local->modified_ms, remote->device, remote->modified_ms);
-    if (local->modified_ms >= remote->modified_ms) {
-        std::string remote_blob;
-        if (auto got = store.Download(title_id, remote_blob); got.ok) {
-            Backup(title_id, "remote-conflict", remote_blob);
-        } else {
-            return Fail("Could not back up the other device's save before replacing it: " +
-                        got.error);
-        }
-        return upload(fmt::format("Save changed on this device and on {}; kept this device's "
-                                  "newer save. The other one was backed up.",
-                                  remote->device),
-                      true);
+    // The store's save would replace this device's: only the player may decide that.
+    const bool conflict = !local->Empty() && local_hash != base;
+    if (!choice || *choice == Choice::Later) {
+        Result result{Outcome::NeedsChoice,
+                      fmt::format("A save from {} is waiting for your choice.", remote->device),
+                      conflict};
+        result.offer = Offer{
+            .conflict = conflict,
+            .local_empty = local->Empty(),
+            .device = remote->device,
+            .remote_modified_ms = remote->modified_ms,
+            .local_modified_ms = local->modified_ms,
+        };
+        return result;
     }
-    return download(fmt::format("Save changed on this device and on {}; kept the newer save "
-                                "from {}. This device's save was backed up.",
-                                remote->device, remote->device),
-                    true);
+    if (*choice == Choice::UseRemote) {
+        return download(conflict ? fmt::format("Used the save from {}. This device's save was "
+                                               "backed up.",
+                                               remote->device)
+                                 : fmt::format("Save synced from {}.", remote->device),
+                        conflict);
+    }
+    if (local->Empty()) {
+        return {Outcome::UpToDate, "This device has no save to keep."};
+    }
+    LOG_INFO(Frontend, "Save sync: keeping this device's save of {} over the one from {}", title,
+             remote->device);
+    std::string remote_blob;
+    if (auto got = store.Download(title_id, remote_blob); got.ok) {
+        Backup(title_id, "remote-replaced", remote_blob);
+    } else {
+        return Fail("Could not back up the other device's save before replacing it: " +
+                    got.error);
+    }
+    return upload(fmt::format("Kept this device's save and uploaded it. The save from {} was "
+                              "backed up.",
+                              remote->device),
+                  conflict);
 }
 
-Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user) {
-    auto result = SyncTitleLocked(store, title_id, user);
-    if (result.outcome != Outcome::NoSave) {
+Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user,
+                 std::optional<Choice> choice) {
+    auto result = SyncTitleLocked(store, title_id, user, choice);
+    if (result.outcome != Outcome::NoSave && result.outcome != Outcome::NeedsChoice) {
         RecordStatus(fmt::format("{:016X}: {}", title_id, result.message),
                      result.outcome == Outcome::Failed);
     }

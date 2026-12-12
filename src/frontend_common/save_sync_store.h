@@ -21,7 +21,7 @@ struct RemoteMeta {
     /// Content hash of the save, as written by SaveSync::HashSnapshot.
     std::string hash;
     /// Newest modification time of the save's files on the device that uploaded it, in
-    /// milliseconds since the Unix epoch. Compared when both sides changed: newest wins.
+    /// milliseconds since the Unix epoch. Shown when the player chooses between two saves.
     s64 modified_ms{};
     /// Name of the device that uploaded it, for the log and the UI.
     std::string device;

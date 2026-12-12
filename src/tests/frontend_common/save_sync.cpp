@@ -56,9 +56,10 @@ struct Device {
         }
     }
 
-    SaveSync::Result Sync(SaveSync::Store& store) const {
+    SaveSync::Result Sync(SaveSync::Store& store,
+                          std::optional<SaveSync::Choice> choice = std::nullopt) const {
         Activate();
-        return SaveSync::SyncTitle(store, TitleId, user);
+        return SaveSync::SyncTitle(store, TitleId, user, choice);
     }
 
     std::size_t Backups() const {
@@ -130,8 +131,10 @@ TEST_CASE("Save sync refuses paths that leave the save folder", "[frontend_commo
     }
 }
 
-TEST_CASE("Save sync moves a save between devices and keeps the newest on conflict",
+TEST_CASE("Save sync asks before another device's save replaces this one",
           "[frontend_common]") {
+    using SaveSync::Choice;
+    using SaveSync::Outcome;
     Sandbox sandbox;
     SaveSync::FolderStore store{sandbox.root / "cloud"};
     const Device pc{sandbox.root / "pc"};
@@ -140,50 +143,72 @@ TEST_CASE("Save sync moves a save between devices and keeps the newest on confli
     using std::chrono::minutes;
 
     // Nothing anywhere yet.
-    REQUIRE(pc.Sync(store).outcome == SaveSync::Outcome::NoSave);
+    REQUIRE(pc.Sync(store).outcome == Outcome::NoSave);
 
-    // The PC plays first and uploads.
+    // The PC plays first: its own progress goes up without a question.
     WriteText(pc.AccountSave() / "save.dat", "pc-1", now - minutes{30});
-    REQUIRE(pc.Sync(store).outcome == SaveSync::Outcome::Uploaded);
-    REQUIRE(pc.Sync(store).outcome == SaveSync::Outcome::UpToDate);
+    REQUIRE(pc.Sync(store).outcome == Outcome::Uploaded);
+    REQUIRE(pc.Sync(store).outcome == Outcome::UpToDate);
 
-    // The Mac, with a different profile id, gets it in its own profile's folder.
-    REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::Downloaded);
+    // The Mac has no save: it is offered the PC's, and nothing changes until it accepts.
+    auto result = mac.Sync(store);
+    REQUIRE(result.outcome == Outcome::NeedsChoice);
+    REQUIRE(result.offer.has_value());
+    REQUIRE(result.offer->local_empty);
+    REQUIRE_FALSE(result.offer->conflict);
+    REQUIRE(result.offer->device == SaveSync::DeviceName());
+    REQUIRE(mac.Sync(store, Choice::Later).outcome == Outcome::NeedsChoice);
+    REQUIRE_FALSE(fs::exists(mac.AccountSave() / "save.dat"));
+    // Accepted: it lands in the Mac's own profile folder.
+    REQUIRE(mac.Sync(store, Choice::UseRemote).outcome == Outcome::Downloaded);
     REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-1");
-    REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::UpToDate);
+    REQUIRE(mac.Sync(store).outcome == Outcome::UpToDate);
 
-    // The Mac plays on: its save goes up, and the PC takes it without a conflict.
+    // The Mac plays on and uploads; the PC is asked, and its replaced save is backed up.
     WriteText(mac.AccountSave() / "save.dat", "mac-2", now - minutes{20});
     WriteText(mac.AccountSave() / "extra" / "slot2.dat", "mac-slot", now - minutes{20});
-    REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::Uploaded);
-    auto result = pc.Sync(store);
-    REQUIRE(result.outcome == SaveSync::Outcome::Downloaded);
+    REQUIRE(mac.Sync(store).outcome == Outcome::Uploaded);
+    result = pc.Sync(store);
+    REQUIRE(result.outcome == Outcome::NeedsChoice);
+    REQUIRE_FALSE(result.offer->conflict);
+    REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "pc-1");
+    result = pc.Sync(store, Choice::UseRemote);
+    REQUIRE(result.outcome == Outcome::Downloaded);
     REQUIRE_FALSE(result.conflict);
     REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "mac-2");
     REQUIRE(ReadText(pc.AccountSave() / "extra" / "slot2.dat") == "mac-slot");
-    // The PC's replaced save was backed up.
     REQUIRE(pc.Backups() == 1);
 
-    // Both change before syncing; the Mac's change is newer, so it wins on both devices.
-    WriteText(pc.AccountSave() / "save.dat", "pc-3-older", now - minutes{10});
-    WriteText(mac.AccountSave() / "save.dat", "mac-3-newer", now - minutes{5});
-    REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::Uploaded);
+    // Both change: the PC is asked which to keep, with both times. It keeps its own: that is
+    // uploaded, the Mac's is backed up, and the Mac is then offered the PC's.
+    WriteText(pc.AccountSave() / "save.dat", "pc-3", now - minutes{10});
+    WriteText(mac.AccountSave() / "save.dat", "mac-3", now - minutes{5});
+    REQUIRE(mac.Sync(store).outcome == Outcome::Uploaded);
     result = pc.Sync(store);
-    REQUIRE(result.outcome == SaveSync::Outcome::Downloaded);
+    REQUIRE(result.outcome == Outcome::NeedsChoice);
+    REQUIRE(result.offer->conflict);
+    REQUIRE(result.offer->remote_modified_ms > result.offer->local_modified_ms);
+    result = pc.Sync(store, Choice::KeepLocal);
+    REQUIRE(result.outcome == Outcome::Uploaded);
     REQUIRE(result.conflict);
-    REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "mac-3-newer");
     REQUIRE(pc.Backups() == 2);
+    REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "pc-3");
+    result = mac.Sync(store);
+    REQUIRE(result.outcome == Outcome::NeedsChoice);
+    REQUIRE_FALSE(result.offer->conflict);
+    REQUIRE(mac.Sync(store, Choice::UseRemote).outcome == Outcome::Downloaded);
+    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-3");
 
-    // Both change again; this time the PC's is newer: it is uploaded, the other is backed up.
-    WriteText(mac.AccountSave() / "save.dat", "mac-4-older", now - minutes{3});
-    REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::Uploaded);
-    WriteText(pc.AccountSave() / "save.dat", "pc-4-newer", now - minutes{1});
-    result = pc.Sync(store);
-    REQUIRE(result.outcome == SaveSync::Outcome::Uploaded);
+    // Both change again; this time the PC takes the Mac's, backing its own up.
+    WriteText(mac.AccountSave() / "save.dat", "mac-4", now - minutes{3});
+    REQUIRE(mac.Sync(store).outcome == Outcome::Uploaded);
+    WriteText(pc.AccountSave() / "save.dat", "pc-4", now - minutes{1});
+    result = pc.Sync(store, Choice::UseRemote);
+    REQUIRE(result.outcome == Outcome::Downloaded);
     REQUIRE(result.conflict);
     REQUIRE(pc.Backups() == 3);
-    REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::Downloaded);
-    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-4-newer");
+    REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "mac-4");
+    REQUIRE(pc.Sync(store).outcome == Outcome::UpToDate);
 }
 
 TEST_CASE("Save sync keeps the local save while a sync app is still copying",
@@ -207,7 +232,7 @@ TEST_CASE("Save sync keeps the local save while a sync app is still copying",
         std::ofstream file{blob_path, std::ios::binary | std::ios::trunc};
         file << SaveSync::PackSnapshot(stale);
     }
-    REQUIRE(mac.Sync(store).outcome == SaveSync::Outcome::Skipped);
+    REQUIRE(mac.Sync(store, SaveSync::Choice::UseRemote).outcome == SaveSync::Outcome::Skipped);
     REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "mac-old");
 }
 
@@ -232,13 +257,16 @@ TEST_CASE("Save sync of every game finds old saves and leaves the running game a
     REQUIRE(summary.failed == 0);
     REQUIRE(SaveSync::LastStatus().has_value());
 
-    // The Mac has nothing: a sync of every game brings both, though neither was started there.
+    // The Mac has nothing: a sync of every game offers both, and downloads neither unasked.
     mac.Activate();
     summary = SaveSync::SyncAll(store, mac.user);
-    REQUIRE(summary.downloaded == 2);
+    REQUIRE(summary.downloaded == 0);
+    REQUIRE(summary.needs_choice == 2);
+    REQUIRE_FALSE(fs::exists(mac.AccountSave() / "save.dat"));
+    REQUIRE(mac.Sync(store, SaveSync::Choice::UseRemote).outcome == SaveSync::Outcome::Downloaded);
     REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1");
 
-    // A newer save on the PC for a game the Mac is playing: the Mac's save is not touched.
+    // A newer save on the PC for a game the Mac is playing: that game is left out entirely.
     WriteText(pc.AccountSave() / "save.dat", "pc-game-1-v2", now - std::chrono::minutes{5});
     pc.Activate();
     REQUIRE(SaveSync::SyncAll(store, pc.user).uploaded == 1);
@@ -248,9 +276,9 @@ TEST_CASE("Save sync of every game finds old saves and leaves the running game a
         SaveSync::SetRunningTitle(0);
     };
     summary = SaveSync::SyncAll(store, mac.user);
-    REQUIRE(summary.downloaded == 0);
+    REQUIRE(summary.needs_choice == 1);
     REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1");
     SaveSync::SetRunningTitle(0);
-    REQUIRE(SaveSync::SyncAll(store, mac.user).downloaded == 1);
-    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1-v2");
+    REQUIRE(SaveSync::SyncAll(store, mac.user).needs_choice == 2);
+    REQUIRE(ReadText(mac.AccountSave() / "save.dat") == "pc-game-1");
 }

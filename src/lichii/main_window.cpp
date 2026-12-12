@@ -117,6 +117,7 @@
 #include <QClipboard>
 #include <QComboBox>
 #include <QDate>
+#include <QDateTime>
 #include <QDesktopServices>
 #include <QDialogButtonBox>
 #include <QDir>
@@ -133,6 +134,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
+#include <QLocale>
 #include <QMimeData>
 #include <QPalette>
 #include <QPlainTextEdit>
@@ -3022,7 +3024,12 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
-    SyncSaveBeforeBoot(title_id);
+    QString save_sync_name;
+    if (std::string name; loader && loader->ReadTitle(name) == Loader::ResultStatus::Success &&
+                          !name.empty()) {
+        save_sync_name = QString::fromStdString(name);
+    }
+    SyncSaveBeforeBoot(title_id, save_sync_name);
     if (close_pending) {
         return;
     }
@@ -8073,7 +8080,62 @@ bool MainWindow::ConfirmClose() {
                        tr("Close"), QStringLiteral("x"), &close_confirmation);
 }
 
-void MainWindow::SyncSaveBeforeBoot(u64 title_id) {
+SaveSync::Choice MainWindow::AskSaveSyncChoice(const SaveSync::Offer& offer,
+                                               const QString& title_name, bool before_play) {
+    const auto when = [](s64 ms) {
+        return ms > 0 ? QLocale().toString(QDateTime::fromMSecsSinceEpoch(ms), QLocale::ShortFormat)
+                      : tr("unknown time");
+    };
+    const QString device = QString::fromStdString(offer.device);
+    const QString game = title_name.isEmpty() ? tr("this game") : title_name;
+
+    QMessageBox box(QMessageBox::Question, tr("Save Sync"), QString{}, QMessageBox::NoButton,
+                    this);
+    QAbstractButton* use_remote = nullptr;
+    QAbstractButton* keep_local = nullptr;
+    QAbstractButton* later = nullptr;
+    if (!offer.conflict) {
+        box.setText(tr("A newer save of %1 from %2 is in the cloud.").arg(game, device));
+        box.setInformativeText(
+            (offer.local_empty ? tr("This computer has no save for this game yet.")
+                               : tr("Saved on %1: %2").arg(device, when(offer.remote_modified_ms))) +
+            QStringLiteral("\n\n") +
+            (before_play ? tr("Sync it to this computer before playing?")
+                         : tr("Sync it to this computer now?")) +
+            (offer.local_empty ? QString{}
+                               : QStringLiteral(" ") +
+                                     tr("This computer's save is backed up first.")));
+        use_remote = box.addButton(tr("Sync"), QMessageBox::AcceptRole);
+        later = box.addButton(before_play ? tr("Not now (play with this computer's save)")
+                                          : tr("Not now"),
+                              QMessageBox::RejectRole);
+    } else {
+        box.setIcon(QMessageBox::Warning);
+        box.setText(tr("The save of %1 on this computer is different from the one from %2.")
+                        .arg(game, device));
+        box.setInformativeText(
+            tr("This computer: saved %1\n%2: saved %3\n\n"
+               "Override this computer's save with the one from %2? Whichever save is replaced "
+               "is backed up.")
+                .arg(when(offer.local_modified_ms), device, when(offer.remote_modified_ms)));
+        use_remote = box.addButton(tr("Override with %1's save").arg(device),
+                                   QMessageBox::AcceptRole);
+        keep_local = box.addButton(tr("Keep this computer's save"), QMessageBox::DestructiveRole);
+        later = box.addButton(tr("Decide later"), QMessageBox::RejectRole);
+    }
+    box.setDefaultButton(qobject_cast<QPushButton*>(use_remote));
+    box.setEscapeButton(later);
+    box.exec();
+    if (box.clickedButton() == use_remote) {
+        return SaveSync::Choice::UseRemote;
+    }
+    if (keep_local != nullptr && box.clickedButton() == keep_local) {
+        return SaveSync::Choice::KeepLocal;
+    }
+    return SaveSync::Choice::Later;
+}
+
+void MainWindow::SyncSaveBeforeBoot(u64 title_id, const QString& title_name) {
     save_sync_title_id = 0;
     // From here the game owns its save: a sync of every game must leave it alone.
     SaveSync::SetRunningTitle(title_id);
@@ -8092,39 +8154,46 @@ void MainWindow::SyncSaveBeforeBoot(u64 title_id) {
     std::shared_ptr<SaveSync::Store> store = SaveSync::MakeConfiguredStore(error);
     if (!store) {
         LOG_WARNING(Frontend, "Save sync is off for this game: {}", error);
-        statusBar()->showMessage(
-            tr("Save sync is off for this game: %1").arg(QString::fromStdString(error)), 30000);
         return;
     }
 
     // The game hasn't opened its save yet, so the synced one can replace it safely. Not
     // cancellable: a download finishing after the game starts would change files in use.
-    QProgressDialog progress(tr("Syncing save data..."), QString{}, 0, 0, this);
-    progress.setWindowModality(Qt::ApplicationModal);
-    progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
-    progress.setCancelButton(nullptr);
-    progress.setMinimumDuration(500);
-    QFutureWatcher<SaveSync::Result> watcher;
-    QEventLoop loop;
-    connect(&watcher, &QFutureWatcher<SaveSync::Result>::finished, &loop, &QEventLoop::quit);
-    watcher.setFuture(QtConcurrent::run([store, title_id, user = *user] {
-        return SaveSync::SyncTitle(*store, title_id, user);
-    }));
-    loop.exec();
-    const auto result = watcher.result();
+    const auto run = [&](std::optional<SaveSync::Choice> choice) {
+        QProgressDialog progress(tr("Syncing save data..."), QString{}, 0, 0, this);
+        progress.setWindowModality(Qt::ApplicationModal);
+        progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
+        progress.setCancelButton(nullptr);
+        progress.setMinimumDuration(500);
+        QFutureWatcher<SaveSync::Result> watcher;
+        QEventLoop loop;
+        connect(&watcher, &QFutureWatcher<SaveSync::Result>::finished, &loop, &QEventLoop::quit);
+        watcher.setFuture(QtConcurrent::run([store, title_id, user = *user, choice] {
+            return SaveSync::SyncTitle(*store, title_id, user, choice);
+        }));
+        loop.exec();
+        return watcher.result();
+    };
+    auto result = run(std::nullopt);
+    if (result.outcome == SaveSync::Outcome::NeedsChoice && result.offer) {
+        const auto choice = AskSaveSyncChoice(*result.offer, title_name, true);
+        if (choice != SaveSync::Choice::Later) {
+            result = run(choice);
+        }
+    }
 
     // Sync again when the game stops, even after a failure here: the three-way check then
     // decides what to send.
     save_sync_title_id = title_id;
+    save_sync_title_name = title_name;
     save_sync_user = *user;
 
     if (result.outcome == SaveSync::Outcome::Failed) {
         LOG_WARNING(Frontend, "Save sync before {:016X} failed: {}", title_id, result.message);
         ShowSaveSyncProblem(tr("Save sync failed, so this game uses this device's save.\n\n%1")
                                 .arg(QString::fromStdString(result.message)));
-    } else if (result.outcome == SaveSync::Outcome::Downloaded ||
-               result.outcome == SaveSync::Outcome::Skipped || result.conflict) {
-        statusBar()->showMessage(QString::fromStdString(result.message), 30000);
+    } else if (result.outcome == SaveSync::Outcome::Skipped) {
+        ShowSaveSyncProblem(QString::fromStdString(result.message));
     }
 }
 
@@ -8142,25 +8211,53 @@ void MainWindow::SyncSaveAfterStop() {
     }
     WaitForSaveSync();
     const auto user = save_sync_user;
+    const auto title_name = save_sync_title_name;
     auto future = QtConcurrent::run([store, title_id, user] {
         const auto result = SaveSync::SyncTitle(*store, title_id, user);
         if (result.outcome == SaveSync::Outcome::Failed) {
-            LOG_WARNING(Frontend, "Save sync after {:016X} failed: {}", title_id, result.message);
+            LOG_WARNING(Frontend, "Save sync after {:016X} failed: {}", title_id,
+                        result.message);
         }
         return result;
     });
-    // Report on the UI thread when it ends.
+    // Report, or ask, on the UI thread when it ends.
     auto* reporter = new QFutureWatcher<SaveSync::Result>(this);
-    connect(reporter, &QFutureWatcher<SaveSync::Result>::finished, this, [this, reporter] {
-        const auto result = reporter->result();
-        reporter->deleteLater();
-        if (result.outcome == SaveSync::Outcome::Failed) {
-            ShowSaveSyncProblem(tr("This game's save could not be synced.\n\n%1")
-                                    .arg(QString::fromStdString(result.message)));
-        } else if (result.conflict || result.outcome == SaveSync::Outcome::Uploaded) {
-            statusBar()->showMessage(QString::fromStdString(result.message), 15000);
-        }
-    });
+    connect(reporter, &QFutureWatcher<SaveSync::Result>::finished, this,
+            [this, reporter, store, title_id, user, title_name] {
+                const auto result = reporter->result();
+                reporter->deleteLater();
+                if (result.outcome == SaveSync::Outcome::Failed) {
+                    ShowSaveSyncProblem(tr("This game's save could not be synced.\n\n%1")
+                                            .arg(QString::fromStdString(result.message)));
+                    return;
+                }
+                // The cloud save changed on another device while this one played. Ask
+                // only when no game runs: the next start asks otherwise.
+                if (result.outcome != SaveSync::Outcome::NeedsChoice || !result.offer ||
+                    emulation_running || boot_in_progress || close_pending) {
+                    return;
+                }
+                const auto answer = AskSaveSyncChoice(*result.offer, title_name, false);
+                if (answer == SaveSync::Choice::Later || emulation_running ||
+                    boot_in_progress || close_pending) {
+                    return;
+                }
+                auto again = QtConcurrent::run([store, title_id, user, answer] {
+                    return SaveSync::SyncTitle(*store, title_id, user, answer);
+                });
+                auto* done = new QFutureWatcher<SaveSync::Result>(this);
+                connect(done, &QFutureWatcher<SaveSync::Result>::finished, this, [this, done] {
+                    const auto final_result = done->result();
+                    done->deleteLater();
+                    if (final_result.outcome == SaveSync::Outcome::Failed) {
+                        ShowSaveSyncProblem(
+                            tr("This game's save could not be synced.\n\n%1")
+                                .arg(QString::fromStdString(final_result.message)));
+                    }
+                });
+                done->setFuture(again);
+                save_sync_watcher.setFuture(QFuture<void>{again});
+            });
     reporter->setFuture(future);
     save_sync_watcher.setFuture(QFuture<void>{future});
 }

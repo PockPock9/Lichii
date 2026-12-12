@@ -131,6 +131,11 @@ namespace InputCommon {
 class InputSubsystem;
 }
 
+namespace SaveSync {
+struct Offer;
+enum class Choice;
+} // namespace SaveSync
+
 namespace Service::AM {
 struct FrontendAppletParameters;
 enum class AppletId : u32;
@@ -581,10 +586,15 @@ private:
                       QMessageBox::StandardButtons(QMessageBox::Yes | QMessageBox::No),
                   QMessageBox::StandardButton defaultButton = QMessageBox::NoButton);
 
-    /// Save sync: takes the newer synced save before the game loads (blocking, with progress).
-    void SyncSaveBeforeBoot(u64 title_id);
-    /// Save sync: sends the save of the game that just stopped, in the background.
+    /// Save sync: before the game loads (blocking, with progress), sends this device's save, or
+    /// asks before another device's save replaces it.
+    void SyncSaveBeforeBoot(u64 title_id, const QString& title_name);
+    /// Save sync: sends the save of the game that just stopped, in the background; asks first
+    /// when the synced save changed on another device meanwhile.
     void SyncSaveAfterStop();
+    /// Asks the player whether another device's save should replace this one's.
+    SaveSync::Choice AskSaveSyncChoice(const SaveSync::Offer& offer, const QString& title_name,
+                                       bool before_play);
     /// Waits for a background save upload, so closing Lichii or starting a game can't cut it off.
     void WaitForSaveSync();
     /// Syncs every game's save in the background: at startup and after Settings closes, so
@@ -600,6 +610,7 @@ private:
 
     // The game and profile whose save is synced when the running game stops; 0 when none.
     u64 save_sync_title_id{};
+    QString save_sync_title_name;
     Common::UUID save_sync_user{};
     QFutureWatcher<void> save_sync_watcher;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
