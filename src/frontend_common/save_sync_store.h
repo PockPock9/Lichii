@@ -83,6 +83,8 @@ public:
 
 private:
     StoreResult EnsureAccessToken();
+    /// A copy of the access token, taken under its lock: a refresh may replace it at any time.
+    std::string CurrentToken();
     StoreResult FindFile(u64 title_id, std::optional<std::string>& file_id,
                          std::optional<RemoteMeta>* meta);
 

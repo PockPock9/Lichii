@@ -527,3 +527,23 @@ TEST_CASE("Save sync keeps the local save when it can't back it up", "[frontend_
     REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "mac");
     REQUIRE(pc.Backups() == 1);
 }
+
+TEST_CASE("Save sync shows no impossible save times from another device", "[frontend_common]") {
+    Sandbox sandbox;
+    SaveSync::FolderStore store{sandbox.root / "cloud"};
+    const auto info = sandbox.root / "cloud" / "Lichii Save Sync" /
+                      fmt::format("{:016X}.json", TitleId);
+    std::optional<SaveSync::RemoteMeta> meta;
+    for (const auto* modified :
+         {"\"99999999999999999999\"", "\"-5\"", "9223372036854775807", "\"abc\""}) {
+        INFO(modified);
+        WriteText(info, fmt::format(R"({{"hash":"h","modified_ms":{},"device":"Mac"}})", modified),
+                  fs::file_time_type::clock::now());
+        REQUIRE(store.GetMeta(TitleId, meta).ok);
+        REQUIRE(meta->modified_ms == 0);
+    }
+    WriteText(info, R"({"hash":"h","modified_ms":"1700000000000","device":"Mac"})",
+              fs::file_time_type::clock::now());
+    REQUIRE(store.GetMeta(TitleId, meta).ok);
+    REQUIRE(meta->modified_ms == 1700000000000);
+}

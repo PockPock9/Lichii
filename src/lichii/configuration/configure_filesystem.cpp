@@ -159,8 +159,10 @@ void ConfigureFilesystem::ApplySaveSyncSettings() {
             Settings::values.save_sync_webdav_url.GetValue(),
             Settings::values.save_sync_webdav_user.GetValue(),
             webdav_password->text().toStdString());
-        webdav_password->clear();
-        if (!saved.ok) {
+        if (saved.ok) {
+            webdav_password->clear();
+        } else {
+            // Kept in the field, so fixing the address doesn't mean typing it again.
             QMessageBox::warning(this, tr("WebDAV"), QString::fromStdString(saved.error));
         }
     } else if (webdav_user->text().trimmed().isEmpty()) {

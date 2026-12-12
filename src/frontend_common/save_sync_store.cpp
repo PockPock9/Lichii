@@ -156,6 +156,10 @@ std::optional<RemoteMeta> MetaFromJson(const nlohmann::json& json) {
     } catch (...) {
         meta.modified_ms = 0;
     }
+    // Shown to the player as a date: drop times no clock can show (before 1970, after 2255).
+    if (meta.modified_ms < 0 || meta.modified_ms > (s64{1} << 43)) {
+        meta.modified_ms = 0;
+    }
     if (const auto it = json.find("device"); it != json.end() && it->is_string()) {
         meta.device = CleanRemoteText(it->get<std::string>());
     }
@@ -553,6 +557,11 @@ StoreResult GoogleDriveStore::EnsureAccessToken() {
     return {};
 }
 
+std::string GoogleDriveStore::CurrentToken() {
+    std::scoped_lock lock{token_mutex};
+    return access_token;
+}
+
 StoreResult GoogleDriveStore::FindFile(u64 title_id, std::optional<std::string>& file_id,
                                        std::optional<RemoteMeta>* meta) {
     file_id.reset();
@@ -568,7 +577,7 @@ StoreResult GoogleDriveStore::FindFile(u64 title_id, std::optional<std::string>&
                                   "&orderBy=modifiedTime%20desc"
                                   "&fields=files(id%2CappProperties)&q={}",
                                   PercentEncode(query));
-    const httplib::Headers headers{{"Authorization", "Bearer " + access_token}};
+    const httplib::Headers headers{{"Authorization", "Bearer " + CurrentToken()}};
     const auto result = client.Get(path, headers);
     if (!result || result->status != 200) {
         return StoreResult::Fail(DescribeFailure(result, "list synced saves"));
@@ -610,7 +619,7 @@ StoreResult GoogleDriveStore::Download(u64 title_id, std::string& blob) {
         return StoreResult::Fail("The synced save is no longer on Google Drive.");
     }
     auto client = MakeClient(ApiHost, TransferTimeoutSeconds);
-    const httplib::Headers headers{{"Authorization", "Bearer " + access_token}};
+    const httplib::Headers headers{{"Authorization", "Bearer " + CurrentToken()}};
     blob.clear();
     bool too_large = false;
     const auto result = client.Get(
@@ -642,7 +651,7 @@ StoreResult GoogleDriveStore::Upload(u64 title_id, const RemoteMeta& meta,
     }
     auto client = MakeClient(ApiHost, TimeoutSeconds);
     const httplib::Headers headers{
-        {"Authorization", "Bearer " + access_token},
+        {"Authorization", "Bearer " + CurrentToken()},
         {"X-Upload-Content-Type", "application/octet-stream"},
         {"X-Upload-Content-Length", std::to_string(blob.size())},
     };
@@ -671,7 +680,7 @@ StoreResult GoogleDriveStore::Upload(u64 title_id, const RemoteMeta& meta,
     auto upload_client = MakeClient(ApiHost, TransferTimeoutSeconds);
     const auto result =
         upload_client.Put(location.substr(ApiHost.size()),
-                          httplib::Headers{{"Authorization", "Bearer " + access_token}}, blob,
+                          httplib::Headers{{"Authorization", "Bearer " + CurrentToken()}}, blob,
                           "application/octet-stream");
     if (!result || (result->status != 200 && result->status != 201)) {
         return StoreResult::Fail(DescribeFailure(result, "upload the save"));
@@ -685,7 +694,7 @@ StoreResult GoogleDriveStore::List(std::vector<u64>& title_ids) {
         return token;
     }
     auto client = MakeClient(ApiHost, TimeoutSeconds);
-    const httplib::Headers headers{{"Authorization", "Bearer " + access_token}};
+    const httplib::Headers headers{{"Authorization", "Bearer " + CurrentToken()}};
     std::string page_token;
     do {
         auto path = fmt::format("/drive/v3/files?spaces=appDataFolder&pageSize=1000"
@@ -714,7 +723,7 @@ StoreResult GoogleDriveStore::List(std::vector<u64>& title_ids) {
 
     // Sign-ins from before the account was recorded: look it up once, so Settings can show it.
     if (GoogleDrive::AccountEmail().empty()) {
-        if (const auto email = FetchAccountEmail(access_token); !email.empty()) {
+        if (const auto email = FetchAccountEmail(CurrentToken()); !email.empty()) {
             const auto refresh_token = LoadRefreshToken();
             if (!refresh_token.empty()) {
                 StoreRefreshToken(refresh_token, email);
