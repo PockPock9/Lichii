@@ -8321,14 +8321,22 @@ void MainWindow::SyncSaveAfterStop() {
                                             .arg(QString::fromStdString(result.message)));
                     return;
                 }
-                if (result.outcome == SaveSync::Outcome::Uploaded) {
+                switch (result.outcome) {
+                case SaveSync::Outcome::Uploaded:
                     ShowSaveSyncToast(Spotlight::SyncBadge::State::Done, tr("Save backed up"),
                                       tr("Your progress is in %1.").arg(SaveSyncPlace()));
-                } else if (result.outcome == SaveSync::Outcome::NeedsChoice) {
-                    HideSaveSyncToast();
-                } else {
+                    break;
+                case SaveSync::Outcome::UpToDate:
                     ShowSaveSyncToast(Spotlight::SyncBadge::State::Done,
                                       tr("Your save is up to date"), {}, 1800);
+                    break;
+                case SaveSync::Outcome::Skipped:
+                    ShowSaveSyncProblem(QString::fromStdString(result.message));
+                    break;
+                default:
+                    // No save yet, or a choice to ask below.
+                    HideSaveSyncToast();
+                    break;
                 }
                 // The cloud save changed on another device while this one played. Ask
                 // only when no game runs: the next start asks otherwise.
@@ -8354,6 +8362,9 @@ void MainWindow::SyncSaveAfterStop() {
                         ShowSaveSyncProblem(
                             tr("This game's save could not be synced.\n\n%1")
                                 .arg(QString::fromStdString(final_result.message)));
+                    } else if (final_result.outcome == SaveSync::Outcome::Skipped ||
+                               final_result.outcome == SaveSync::Outcome::NeedsChoice) {
+                        ShowSaveSyncProblem(QString::fromStdString(final_result.message));
                     } else {
                         ShowSaveSyncToast(Spotlight::SyncBadge::State::Done, tr("Save synced"),
                                           QString::fromStdString(final_result.message));

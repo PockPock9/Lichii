@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstring>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -462,4 +463,67 @@ TEST_CASE("Save sync stays safe against a misbehaving WebDAV server", "[.][webda
         REQUIRE_FALSE(result.ok);
         REQUIRE(contains(result.error, "certificate"));
     }
+}
+
+TEST_CASE("Save sync refuses damaged save files before allocating for them",
+          "[frontend_common]") {
+    SaveSync::Snapshot snapshot;
+    snapshot.modified_ms = 1234;
+    snapshot.files.emplace("account/save.dat", "data");
+    const auto blob = SaveSync::PackSnapshot(snapshot);
+    REQUIRE(SaveSync::UnpackSnapshot(blob).has_value());
+
+    // A file count the data can't hold: claims 4 billion files in a few bytes.
+    auto bad = blob;
+    const u32 huge_count = 0xFFFFFFFF;
+    std::memcpy(bad.data() + 16, &huge_count, sizeof(huge_count));
+    REQUIRE_FALSE(SaveSync::UnpackSnapshot(bad).has_value());
+
+    // A save time far in the future is dropped, not converted.
+    auto future = blob;
+    const u64 far = ~u64{0} >> 1;
+    std::memcpy(future.data() + 8, &far, sizeof(far));
+    const auto unpacked = SaveSync::UnpackSnapshot(future);
+    REQUIRE(unpacked.has_value());
+    REQUIRE(unpacked->modified_ms == 0);
+
+    // Cut short anywhere: refused, never read past the end.
+    for (std::size_t size = 0; size < blob.size(); ++size) {
+        REQUIRE_FALSE(SaveSync::UnpackSnapshot(std::string_view{blob}.substr(0, size)));
+    }
+}
+
+TEST_CASE("Save sync keeps the local save when it can't back it up", "[frontend_common]") {
+    using SaveSync::Choice;
+    using SaveSync::Outcome;
+    Sandbox sandbox;
+    SaveSync::FolderStore store{sandbox.root / "cloud"};
+    const Device pc{sandbox.root / "pc"};
+    const Device mac{sandbox.root / "mac"};
+    const auto now = fs::file_time_type::clock::now();
+
+    WriteText(mac.AccountSave() / "save.dat", "mac", now - std::chrono::minutes{2});
+    REQUIRE(mac.Sync(store).outcome == Outcome::Uploaded);
+    WriteText(pc.AccountSave() / "save.dat", "pc", now - std::chrono::minutes{1});
+
+    // Block the backup folder with a file of the same name.
+    const auto blocked = pc.root / "data" / "save_sync_backups" / fmt::format("{:016X}", TitleId);
+    fs::create_directories(blocked.parent_path());
+    std::ofstream{blocked} << "x";
+
+    auto result = pc.Sync(store, Choice::UseRemote);
+    REQUIRE(result.outcome == Outcome::Failed);
+    REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "pc");
+    // Keeping this device's save must back up the other one first, too.
+    result = pc.Sync(store, Choice::KeepLocal);
+    REQUIRE(result.outcome == Outcome::Failed);
+    std::string remote_blob;
+    REQUIRE(store.Download(TitleId, remote_blob).ok);
+    REQUIRE(SaveSync::UnpackSnapshot(remote_blob)->files.at("account/save.dat") == "mac");
+
+    // Once backups work again, the choice goes through.
+    fs::remove(blocked);
+    REQUIRE(pc.Sync(store, Choice::UseRemote).outcome == Outcome::Downloaded);
+    REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "mac");
+    REQUIRE(pc.Backups() == 1);
 }

@@ -40,6 +40,11 @@ constexpr std::string_view Magic{"LSAVE1\0\0", 8};
 constexpr std::string_view AccountPrefix = "account/";
 constexpr std::string_view DevicePrefix = "device/";
 constexpr std::size_t BackupsKept = 10;
+/// Far more files than any game's save has; bounds what a damaged or hostile blob can make
+/// Lichii allocate.
+constexpr u32 MaxSnapshotFiles = 65536;
+/// Save times beyond this (year 2255) are damaged: they would overflow the clock conversions.
+constexpr u64 MaxModifiedMs = u64{1} << 43;
 
 // One sync at a time: the boot-time sync of the next game must not race the upload of the last.
 std::mutex sync_mutex;
@@ -334,9 +339,11 @@ void StoreBase(u64 title_id, const Common::UUID& user, const std::string& hash) 
 
 // --- Backups of the side that loses a conflict, or is replaced by a download. ---
 
-void Backup(u64 title_id, std::string_view reason, std::string_view blob) {
+/// Keeps a copy of a save about to be replaced. False when it could not: the caller must then
+/// leave the save alone, since nothing else holds it.
+[[nodiscard]] bool Backup(u64 title_id, std::string_view reason, std::string_view blob) {
     if (blob.empty()) {
-        return;
+        return true;
     }
     const auto dir = FS::GetEdenPath(FS::EdenPath::EdenDir) / "save_sync_backups" /
                      TitleName(title_id);
@@ -357,7 +364,9 @@ void Backup(u64 title_id, std::string_view reason, std::string_view blob) {
                                   local.tm_hour, local.tm_min, local.tm_sec, millis, reason);
     if (!WriteWholeFile(dir / name, blob)) {
         LOG_ERROR(Frontend, "Save sync could not back up the save of {}", TitleName(title_id));
-        return;
+        std::error_code ec;
+        fs::remove(dir / name, ec);
+        return false;
     }
     LOG_INFO(Frontend, "Save sync backed up {} to {}", TitleName(title_id),
              FS::PathToUTF8String(dir / name));
@@ -375,6 +384,7 @@ void Backup(u64 title_id, std::string_view reason, std::string_view blob) {
         fs::remove(backups.front(), ec);
         backups.erase(backups.begin());
     }
+    return true;
 }
 
 void AppendU32(std::string& out, u32 value) {
@@ -570,10 +580,12 @@ std::optional<Snapshot> UnpackSnapshot(std::string_view in) {
     Snapshot snapshot;
     u64 modified{};
     u32 count{};
-    if (!ReadValue(in, modified) || !ReadValue(in, count)) {
+    // Every file takes at least 12 bytes of sizes: a count the data can't hold is damage.
+    if (!ReadValue(in, modified) || !ReadValue(in, count) || count > MaxSnapshotFiles ||
+        count > in.size() / 12) {
         return std::nullopt;
     }
-    snapshot.modified_ms = static_cast<s64>(modified);
+    snapshot.modified_ms = modified <= MaxModifiedMs ? static_cast<s64>(modified) : 0;
     for (u32 i = 0; i < count; ++i) {
         u32 name_size{};
         if (!ReadValue(in, name_size) || in.size() < name_size) {
@@ -666,8 +678,10 @@ Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
             return {Outcome::Skipped,
                     "The synced save is still being copied; this device's save was kept."};
         }
-        if (!local->Empty()) {
-            Backup(title_id, conflict ? "local-conflict" : "local", PackSnapshot(*local));
+        if (!local->Empty() &&
+            !Backup(title_id, conflict ? "local-conflict" : "local", PackSnapshot(*local))) {
+            return Fail("Could not back up this device's save, so it was kept. Check that the "
+                        "disk has free space.");
         }
         if (!ApplyLocal(*dirs, *snapshot)) {
             return Fail("Could not write the synced save; this device's save was kept.");
@@ -738,7 +752,10 @@ Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
              remote->device);
     std::string remote_blob;
     if (auto got = store.Download(title_id, remote_blob); got.ok) {
-        Backup(title_id, "remote-replaced", remote_blob);
+        if (!Backup(title_id, "remote-replaced", remote_blob)) {
+            return Fail("Could not back up the other device's save before replacing it. Check "
+                        "that the disk has free space.");
+        }
     } else {
         return Fail("Could not back up the other device's save before replacing it: " +
                     got.error);

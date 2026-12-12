@@ -257,6 +257,8 @@ constexpr std::string_view OAuthHost = "https://oauth2.googleapis.com";
 constexpr std::string_view AuthorizeUrl = "https://accounts.google.com/o/oauth2/v2/auth";
 constexpr std::string_view DriveScope = "https://www.googleapis.com/auth/drive.appdata";
 constexpr int TimeoutSeconds = 30;
+// A server that is off (a NAS asleep, no network) must not hold a game's start for long.
+constexpr int ConnectTimeoutSeconds = 10;
 // Large saves upload in one request; give it room on slow links.
 constexpr int TransferTimeoutSeconds = 300;
 
@@ -368,7 +370,7 @@ void ForgetRefreshToken() {
 
 httplib::Client MakeClient(std::string_view host, int timeout_seconds) {
     httplib::Client client{std::string{host}};
-    client.set_connection_timeout(TimeoutSeconds);
+    client.set_connection_timeout(ConnectTimeoutSeconds);
     client.set_read_timeout(timeout_seconds);
     client.set_write_timeout(timeout_seconds);
     Common::Net::ConfigureCaStore(client);
