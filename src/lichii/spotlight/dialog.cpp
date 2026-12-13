@@ -528,6 +528,28 @@ private:
             box->setIconPixmap(MessageIcon(look, box->devicePixelRatioF()));
         }
         ApplyMessageSpacing();
+        // Pills too wide for one row even on a wide card are stacked: squeezed, they cut their
+        // labels.
+        if (ButtonRowWidth() > MessageWideTextWidth) {
+            box->findChild<QDialogButtonBox*>()->setOrientation(Qt::Vertical);
+        }
+    }
+
+    // The width the message box's buttons need side by side; 0 once they are stacked.
+    int ButtonRowWidth() const {
+        auto* buttons = box->findChild<QDialogButtonBox*>();
+        if (!buttons || buttons->orientation() == Qt::Vertical) {
+            return 0;
+        }
+        int width = 0;
+        int count = 0;
+        for (auto* button : buttons->buttons()) {
+            if (!button->isHidden()) {
+                width += button->sizeHint().width();
+                ++count;
+            }
+        }
+        return width + ButtonGap * std::max(0, count - 1);
     }
 
     void ApplyMessageSpacing() {
@@ -563,7 +585,8 @@ private:
         auto* informative = box->findChild<QLabel*>(QStringLiteral("qt_msgbox_informativelabel"));
         label->setWordWrap(true);
         int width = MessageTextWidth;
-        if (label->heightForWidth(width) > 8 * label->fontMetrics().lineSpacing()) {
+        if (label->heightForWidth(width) > 8 * label->fontMetrics().lineSpacing() ||
+            ButtonRowWidth() > width) {
             width = MessageWideTextWidth;
         }
         const int title_height = title->isHidden() ? 0 : title->heightForWidth(width);
