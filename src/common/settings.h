@@ -1068,6 +1068,11 @@ struct Values {
     // Save sync: copies each game's save to shared storage when it stops and takes the newer
     // copy before it starts, so the same saves follow the player between devices.
     Setting<bool> save_sync_enabled{linkage, false, "save_sync_enabled", Category::DataStorage};
+    // Ask before sending a save that changed on this device when a game stops, and send nothing
+    // while it plays or when Lichii opens: a game only opened then can't replace a save another
+    // device made.
+    Setting<bool> save_sync_ask_upload{linkage, true, "save_sync_ask_upload",
+                                       Category::DataStorage};
     // "google_drive", "lan", "folder" or "webdav".
     Setting<std::string> save_sync_backend{linkage, "google_drive", "save_sync_backend",
                                            Category::DataStorage};

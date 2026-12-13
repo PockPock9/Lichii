@@ -134,6 +134,8 @@ class InputSubsystem;
 
 namespace SaveSync {
 struct Offer;
+struct Result;
+class Store;
 enum class Choice;
 } // namespace SaveSync
 
@@ -591,9 +593,20 @@ private:
     /// Save sync: before the game loads (blocking, with progress), sends this device's save, or
     /// asks before another device's save replaces it.
     void SyncSaveBeforeBoot(u64 title_id, const QString& title_name);
-    /// Save sync: sends the save of the game that just stopped, in the background; asks first
-    /// when the synced save changed on another device meanwhile.
+    /// Save sync: sends the save of the game that just stopped, in the background (blocking while
+    /// Lichii closes); asks first when the synced save changed on another device meanwhile, and
+    /// with save_sync_ask_upload before sending at all.
     void SyncSaveAfterStop();
+    /// Reports, or asks about, the sync after a game stopped.
+    void FinishSaveSyncAfterStop(const SaveSync::Result& result,
+                                 std::shared_ptr<SaveSync::Store> store, u64 title_id,
+                                 Common::UUID user, const QString& title_name);
+    /// Syncs a stopped game again with the player's answer, then reports how it went.
+    void RunSaveSyncAnswer(std::shared_ptr<SaveSync::Store> store, u64 title_id,
+                           Common::UUID user, const QString& title_name,
+                           std::optional<SaveSync::Choice> choice);
+    /// Asks the player whether this device's changed save should be uploaded.
+    bool AskSaveSyncUpload(const SaveSync::Offer& offer, const QString& title_name);
     /// Asks the player whether another device's save should replace this one's.
     SaveSync::Choice AskSaveSyncChoice(const SaveSync::Offer& offer, const QString& title_name,
                                        bool before_play);
@@ -625,6 +638,8 @@ private:
     Spotlight::SyncToast* save_sync_toast = nullptr;
     /// Save commits last seen and last sent, and when each happened.
     u64 save_sync_commits_seen{};
+    /// Save commits when the game started: none since means the session saved nothing.
+    u64 save_sync_commits_boot{};
     u64 save_sync_commits_sent{};
     std::chrono::steady_clock::time_point save_sync_commit_time{};
     std::chrono::steady_clock::time_point save_sync_sent_time{};
@@ -738,6 +753,8 @@ private:
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;
     bool close_pending = false;
+    /// Closing on a SIGTERM: nobody may be there to answer a question.
+    bool close_unattended = false;
     // The "Close Lichii?" card while it is shown (ConfirmClose)
     QPointer<QDialog> close_confirmation;
     // The path to the game currently running

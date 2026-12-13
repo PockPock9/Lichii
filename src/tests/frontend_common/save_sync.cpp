@@ -61,9 +61,10 @@ struct Device {
     }
 
     SaveSync::Result Sync(SaveSync::Store& store,
-                          std::optional<SaveSync::Choice> choice = std::nullopt) const {
+                          std::optional<SaveSync::Choice> choice = std::nullopt,
+                          bool may_upload = true) const {
         Activate();
-        return SaveSync::SyncTitle(store, TitleId, user, choice);
+        return SaveSync::SyncTitle(store, TitleId, user, choice, may_upload);
     }
 
     std::size_t Backups() const {
@@ -570,4 +571,62 @@ TEST_CASE("Save sync over the local network keeps saves in the shared folder",
     const auto store = SaveSync::MakeConfiguredStore(error);
     REQUIRE(store != nullptr);
     REQUIRE(store->Where() == Common::FS::PathToUTF8String(shared / "Lichii Save Sync"));
+}
+
+TEST_CASE("Save sync uploads a changed save only with the player's OK", "[frontend_common]") {
+    using SaveSync::Choice;
+    using SaveSync::Outcome;
+    Sandbox sandbox;
+    SaveSync::FolderStore store{sandbox.root / "cloud"};
+    const Device pc{sandbox.root / "pc"};
+    const Device mac{sandbox.root / "mac"};
+    const auto now = fs::file_time_type::clock::now();
+    using std::chrono::minutes;
+    constexpr bool Ask = false;
+    const auto info = sandbox.root / "cloud" / "Lichii Save Sync" /
+                      fmt::format("{:016X}.json", TitleId);
+
+    // A first save waits for the OK, and the store stays empty until it comes.
+    WriteText(pc.AccountSave() / "save.dat", "pc-1", now - minutes{30});
+    auto result = pc.Sync(store, std::nullopt, Ask);
+    REQUIRE(result.outcome == Outcome::UploadPending);
+    REQUIRE(result.offer.has_value());
+    REQUIRE(result.offer->device.empty());
+    REQUIRE(result.offer->local_modified_ms > 0);
+    REQUIRE_FALSE(fs::exists(info));
+    REQUIRE(pc.Sync(store).outcome == Outcome::Uploaded);
+    REQUIRE(mac.Sync(store, Choice::UseRemote).outcome == Outcome::Downloaded);
+
+    // The PC's game rewrote its save on opening; the player says no, so the store keeps the save
+    // the Mac has, and the Mac has nothing to take.
+    WriteText(pc.AccountSave() / "save.dat", "pc-opened", now - minutes{20});
+    const auto stored = ReadText(info);
+    result = pc.Sync(store, std::nullopt, Ask);
+    REQUIRE(result.outcome == Outcome::UploadPending);
+    REQUIRE(result.offer->device == SaveSync::DeviceName());
+    REQUIRE(ReadText(info) == stored);
+    REQUIRE(mac.Sync(store, std::nullopt, Ask).outcome == Outcome::UpToDate);
+
+    // The Mac plays and sends its progress: the PC's unsent save is now a conflict to choose,
+    // never an upload, so the Mac's progress can't be replaced by asking for an upload.
+    WriteText(mac.AccountSave() / "save.dat", "mac-2", now - minutes{10});
+    REQUIRE(mac.Sync(store).outcome == Outcome::Uploaded);
+    result = pc.Sync(store, std::nullopt, Ask);
+    REQUIRE(result.outcome == Outcome::NeedsChoice);
+    REQUIRE(result.offer->conflict);
+    result = pc.Sync(store, std::nullopt, true);
+    REQUIRE(result.outcome == Outcome::NeedsChoice);
+    REQUIRE(pc.Sync(store, Choice::UseRemote, Ask).outcome == Outcome::Downloaded);
+    REQUIRE(ReadText(pc.AccountSave() / "save.dat") == "mac-2");
+
+    // Syncing every game without the OK sends nothing and counts what waits.
+    WriteText(pc.AccountSave() / "save.dat", "pc-3", now - minutes{5});
+    pc.Activate();
+    auto summary = SaveSync::SyncAll(store, pc.user, {}, Ask);
+    REQUIRE(summary.upload_pending == 1);
+    REQUIRE(summary.uploaded == 0);
+    REQUIRE(SaveSync::DescribeSummary(summary).find("not uploaded") != std::string::npos);
+    summary = SaveSync::SyncAll(store, pc.user);
+    REQUIRE(summary.uploaded == 1);
+    REQUIRE(summary.upload_pending == 0);
 }

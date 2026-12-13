@@ -456,6 +456,10 @@ std::string DescribeSummary(const Summary& summary) {
         parts.push_back(fmt::format("{} from another device (start the game to choose)",
                                     summary.needs_choice));
     }
+    if (summary.upload_pending > 0) {
+        parts.push_back(fmt::format("{} changed here and not uploaded (Sync now uploads them)",
+                                    summary.upload_pending));
+    }
     if (summary.conflicts > 0) {
         parts.push_back(fmt::format("{} changed on both devices (the other save backed up)",
                                     summary.conflicts));
@@ -480,7 +484,7 @@ std::string DescribeSummary(const Summary& summary) {
     return text;
 }
 
-Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
+Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop, bool may_upload) {
     Summary summary;
     std::vector<u64> remote;
     const auto listed = store.List(remote);
@@ -508,7 +512,7 @@ Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
         if (title_id == running_title.load()) {
             continue;
         }
-        const auto result = SyncTitle(store, title_id, user);
+        const auto result = SyncTitle(store, title_id, user, std::nullopt, may_upload);
         summary.conflicts += result.conflict && result.outcome != Outcome::NeedsChoice ? 1 : 0;
         switch (result.outcome) {
         case Outcome::Uploaded:
@@ -533,6 +537,9 @@ Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
         case Outcome::NeedsChoice:
             ++summary.needs_choice;
             break;
+        case Outcome::UploadPending:
+            ++summary.upload_pending;
+            break;
         case Outcome::NoSave:
             break;
         }
@@ -542,7 +549,7 @@ Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop) {
 }
 
 Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
-                       std::optional<Choice> choice);
+                       std::optional<Choice> choice, bool may_upload);
 
 std::string HashSnapshot(const Snapshot& snapshot) {
     if (snapshot.Empty()) {
@@ -629,7 +636,7 @@ std::string DeviceName() {
 }
 
 Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
-                       std::optional<Choice> choice) {
+                       std::optional<Choice> choice, bool may_upload) {
     std::scoped_lock lock{sync_mutex};
     const auto title = TitleName(title_id);
 
@@ -648,6 +655,20 @@ Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
     if (auto got = store.GetMeta(title_id, remote); !got.ok) {
         return Fail(got.error);
     }
+
+    // Sending this device's save when only it changed waits for the player's OK when asked to.
+    const auto upload_if_allowed = [&](std::string message) -> std::optional<Result> {
+        if (may_upload) {
+            return std::nullopt;
+        }
+        Result result{Outcome::UploadPending, std::move(message)};
+        result.offer = Offer{
+            .device = remote ? remote->device : std::string{},
+            .remote_modified_ms = remote ? remote->modified_ms : 0,
+            .local_modified_ms = local->modified_ms,
+        };
+        return result;
+    };
 
     const auto upload = [&](std::string message, bool conflict) -> Result {
         const RemoteMeta meta{
@@ -711,6 +732,9 @@ Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
         return {Outcome::NoSave, "No save to sync yet."};
     }
     if (!remote) {
+        if (auto pending = upload_if_allowed("This device's save is not uploaded yet.")) {
+            return *pending;
+        }
         return upload("Save uploaded for the first time.", false);
     }
     if (remote->hash == local_hash) {
@@ -720,6 +744,10 @@ Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
         return {Outcome::UpToDate, "Save is up to date."};
     }
     if (!local->Empty() && remote->hash == base) {
+        if (auto pending = upload_if_allowed("This device's save changed and is not uploaded "
+                                             "yet.")) {
+            return *pending;
+        }
         return upload("Save uploaded.", false);
     }
 
@@ -767,9 +795,10 @@ Result SyncTitleLocked(Store& store, u64 title_id, const Common::UUID& user,
 }
 
 Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user,
-                 std::optional<Choice> choice) {
-    auto result = SyncTitleLocked(store, title_id, user, choice);
-    if (result.outcome != Outcome::NoSave && result.outcome != Outcome::NeedsChoice) {
+                 std::optional<Choice> choice, bool may_upload) {
+    auto result = SyncTitleLocked(store, title_id, user, choice, may_upload);
+    if (result.outcome != Outcome::NoSave && result.outcome != Outcome::NeedsChoice &&
+        result.outcome != Outcome::UploadPending) {
         RecordStatus(fmt::format("{:016X}: {}", title_id, result.message),
                      result.outcome == Outcome::Failed);
     }

@@ -39,6 +39,9 @@ enum class Outcome {
     Failed,
     /// Another device's save would replace this one: the player decides (Result::offer).
     NeedsChoice,
+    /// This device's save would be sent, but the sync was told not to upload without the
+    /// player's OK (Result::offer describes both saves). Nothing changed.
+    UploadPending,
 };
 
 /// A save from another device that the player must accept before it replaces this one.
@@ -78,10 +81,11 @@ struct Result {
 /// Brings this device's save for the game and the store's copy together. Sends this device's
 /// save when only it changed. When the store's save would replace this device's (another device
 /// changed it, or both did), nothing changes without a choice: with none, the result is
-/// NeedsChoice with the offer to show; call again with the player's choice. Thread safe; blocks
-/// on file and network I/O.
+/// NeedsChoice with the offer to show; call again with the player's choice. Without may_upload,
+/// a save that only this device changed is not sent either: the result is UploadPending. Thread
+/// safe; blocks on file and network I/O.
 Result SyncTitle(Store& store, u64 title_id, const Common::UUID& user,
-                 std::optional<Choice> choice = std::nullopt);
+                 std::optional<Choice> choice = std::nullopt, bool may_upload = true);
 
 /// What a sync of every game did.
 struct Summary {
@@ -93,6 +97,8 @@ struct Summary {
     int conflicts{};
     /// Saves from another device waiting for the player's choice when the game starts.
     int needs_choice{};
+    /// Saves changed on this device that were not sent (SyncAll without may_upload).
+    int upload_pending{};
     /// The first failure's message, for the UI; the log has them all.
     std::string first_error;
     /// The store could not even list its saves (offline, signed out...).
@@ -105,7 +111,9 @@ struct Summary {
 
 /// Syncs every game with a save on this device for the user, or in the store, one after the
 /// other. Skips the game that is running (see SetRunningTitle). stop ends it between games.
-Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop = {});
+/// Without may_upload, saves changed on this device stay unsent (Summary::upload_pending).
+Summary SyncAll(Store& store, const Common::UUID& user, std::stop_token stop = {},
+                bool may_upload = true);
 
 /// Games on this device with an account save for the user, or a device save.
 std::vector<u64> LocalTitles(const Common::UUID& user);

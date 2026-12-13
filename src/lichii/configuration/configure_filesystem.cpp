@@ -104,6 +104,7 @@ void ConfigureFilesystem::SetConfiguration() {
     ui->cache_game_list->setChecked(UISettings::values.cache_game_list.GetValue());
 
     save_sync_enabled->setChecked(Settings::values.save_sync_enabled.GetValue());
+    save_sync_ask_upload->setChecked(Settings::values.save_sync_ask_upload.GetValue());
     save_sync_backend->setCurrentIndex(std::max(
         0, save_sync_backend->findData(
                QString::fromStdString(Settings::values.save_sync_backend.GetValue()))));
@@ -145,6 +146,7 @@ void ConfigureFilesystem::ApplyConfiguration() {
 
 void ConfigureFilesystem::ApplySaveSyncSettings() {
     Settings::values.save_sync_enabled = save_sync_enabled->isChecked();
+    Settings::values.save_sync_ask_upload = save_sync_ask_upload->isChecked();
     Settings::values.save_sync_backend = save_sync_backend->currentData().toString().toStdString();
     Settings::values.save_sync_folder = save_sync_folder->text().toStdString();
     Settings::values.save_sync_google_client_id = google_client_id->text().trimmed().toStdString();
@@ -178,7 +180,15 @@ void ConfigureFilesystem::BuildSaveSync() {
     save_sync_enabled->setObjectName(QStringLiteral("save_sync_enabled"));
     grid->addWidget(save_sync_enabled, 0, 0, 1, 3);
 
-    grid->addWidget(new QLabel(tr("Store saves in"), save_sync_group), 1, 0);
+    save_sync_ask_upload =
+        new QCheckBox(tr("Ask before uploading a save when a game stops"), save_sync_group);
+    save_sync_ask_upload->setObjectName(QStringLiteral("save_sync_ask_upload"));
+    save_sync_ask_upload->setToolTip(
+        tr("A game that was only opened, or one you don't want to keep, then never replaces "
+           "the save from your other computer. Sync now still uploads every changed save."));
+    grid->addWidget(save_sync_ask_upload, 1, 0, 1, 3);
+
+    grid->addWidget(new QLabel(tr("Store saves in"), save_sync_group), 2, 0);
     save_sync_backend = new QComboBox(save_sync_group);
     save_sync_backend->setObjectName(QStringLiteral("save_sync_backend"));
     save_sync_backend->addItem(tr("Google Drive"), QStringLiteral("google_drive"));
@@ -189,50 +199,50 @@ void ConfigureFilesystem::BuildSaveSync() {
     // The longest choice would set the page's narrowest width; the combo elides it instead.
     save_sync_backend->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     save_sync_backend->setMinimumContentsLength(12);
-    grid->addWidget(save_sync_backend, 1, 1, 1, 2);
+    grid->addWidget(save_sync_backend, 2, 1, 1, 2);
 
     save_sync_folder_label = new QLabel(tr("Folder"), save_sync_group);
-    grid->addWidget(save_sync_folder_label, 2, 0);
+    grid->addWidget(save_sync_folder_label, 3, 0);
     save_sync_folder = new QLineEdit(save_sync_group);
     save_sync_folder->setObjectName(QStringLiteral("save_sync_folder"));
-    grid->addWidget(save_sync_folder, 2, 1);
+    grid->addWidget(save_sync_folder, 3, 1);
     save_sync_folder_button = new QToolButton(save_sync_group);
     save_sync_folder_button->setText(QStringLiteral("..."));
-    grid->addWidget(save_sync_folder_button, 2, 2);
+    grid->addWidget(save_sync_folder_button, 3, 2);
 
     webdav_url_label = new QLabel(tr("Server address"), save_sync_group);
-    grid->addWidget(webdav_url_label, 3, 0);
+    grid->addWidget(webdav_url_label, 4, 0);
     webdav_url = new QLineEdit(save_sync_group);
     webdav_url->setObjectName(QStringLiteral("save_sync_webdav_url"));
     webdav_url->setPlaceholderText(
         QStringLiteral("https://cloud.example.com/remote.php/dav/files/you/"));
-    grid->addWidget(webdav_url, 3, 1, 1, 2);
+    grid->addWidget(webdav_url, 4, 1, 1, 2);
 
     webdav_user_label = new QLabel(tr("User name"), save_sync_group);
-    grid->addWidget(webdav_user_label, 4, 0);
+    grid->addWidget(webdav_user_label, 5, 0);
     webdav_user = new QLineEdit(save_sync_group);
     webdav_user->setObjectName(QStringLiteral("save_sync_webdav_user"));
-    grid->addWidget(webdav_user, 4, 1, 1, 2);
+    grid->addWidget(webdav_user, 5, 1, 1, 2);
 
     webdav_password_label = new QLabel(tr("Password"), save_sync_group);
-    grid->addWidget(webdav_password_label, 5, 0);
+    grid->addWidget(webdav_password_label, 6, 0);
     webdav_password = new QLineEdit(save_sync_group);
     webdav_password->setEchoMode(QLineEdit::Password);
-    grid->addWidget(webdav_password, 5, 1, 1, 2);
+    grid->addWidget(webdav_password, 6, 1, 1, 2);
 
     google_client_id_label = new QLabel(tr("OAuth client ID"), save_sync_group);
-    grid->addWidget(google_client_id_label, 6, 0);
+    grid->addWidget(google_client_id_label, 7, 0);
     google_client_id = new QLineEdit(save_sync_group);
     google_client_id->setObjectName(QStringLiteral("save_sync_google_client_id"));
     google_client_id->setPlaceholderText(QStringLiteral("…apps.googleusercontent.com"));
-    grid->addWidget(google_client_id, 6, 1, 1, 2);
+    grid->addWidget(google_client_id, 7, 1, 1, 2);
 
     google_client_secret_label = new QLabel(tr("OAuth client secret"), save_sync_group);
-    grid->addWidget(google_client_secret_label, 7, 0);
+    grid->addWidget(google_client_secret_label, 8, 0);
     google_client_secret = new QLineEdit(save_sync_group);
     google_client_secret->setObjectName(QStringLiteral("save_sync_google_client_secret"));
     google_client_secret->setEchoMode(QLineEdit::Password);
-    grid->addWidget(google_client_secret, 7, 1, 1, 2);
+    grid->addWidget(google_client_secret, 8, 1, 1, 2);
 
     // The status rows lead with save sync's badge: it spins while busy and checks off when done.
     const auto status_row = [&](Spotlight::SyncBadge*& badge, QLabel*& label, int row) {
@@ -246,33 +256,34 @@ void ConfigureFilesystem::BuildSaveSync() {
         line->addWidget(label, 1);
         grid->addLayout(line, row, 0, 1, 2);
     };
-    status_row(google_badge, google_status, 8);
+    status_row(google_badge, google_status, 9);
     google_sign_in = new QPushButton(save_sync_group);
-    grid->addWidget(google_sign_in, 8, 2);
+    grid->addWidget(google_sign_in, 9, 2);
 
-    status_row(webdav_badge, webdav_status, 9);
+    status_row(webdav_badge, webdav_status, 10);
     webdav_test = new QPushButton(tr("Check connection"), save_sync_group);
-    grid->addWidget(webdav_test, 9, 2);
+    grid->addWidget(webdav_test, 10, 2);
 
-    status_row(save_sync_badge, save_sync_last, 10);
+    status_row(save_sync_badge, save_sync_last, 11);
     save_sync_last->setTextInteractionFlags(Qt::TextSelectableByMouse);
     save_sync_now = new QPushButton(tr("Sync now"), save_sync_group);
-    grid->addWidget(save_sync_now, 10, 2);
+    grid->addWidget(save_sync_now, 11, 2);
 
     save_sync_help = new QLabel(save_sync_group);
     save_sync_help->setWordWrap(true);
     save_sync_help->setText(
-        tr("Lichii backs up your saves when it opens, while you play and when a game stops. "
-           "When you start a game whose save came from another computer, Lichii asks before "
-           "using it, and if both saves changed it lets you choose which to keep. The save "
-           "replaced is kept in the save_sync_backups folder. Saves follow the profile you "
-           "play with on each computer."));
-    grid->addWidget(save_sync_help, 12, 0, 1, 3);
+        tr("When you stop a game you saved in, Lichii asks before uploading its save; a game "
+           "you only opened sends nothing. With asking off, saves upload on their own, also "
+           "while you play. When you start a game whose save came from another computer, "
+           "Lichii asks before using it, and if both saves changed it lets you choose which to "
+           "keep. The save replaced is kept in the save_sync_backups folder. Saves follow the "
+           "profile you play with on each computer."));
+    grid->addWidget(save_sync_help, 13, 0, 1, 3);
 
     save_sync_folder_hint = new QLabel(save_sync_group);
     save_sync_folder_hint->setWordWrap(true);
     save_sync_folder_hint->setOpenExternalLinks(true);
-    grid->addWidget(save_sync_folder_hint, 11, 0, 1, 3);
+    grid->addWidget(save_sync_folder_hint, 12, 0, 1, 3);
     grid->setColumnStretch(1, 1);
 
     ui->verticalLayout_3->addWidget(save_sync_group);
@@ -372,6 +383,7 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
     const bool busy = google_watcher.isRunning();
 
     save_sync_backend->setEnabled(enabled);
+    save_sync_ask_upload->setEnabled(enabled);
     for (QWidget* widget : {static_cast<QWidget*>(save_sync_folder_label),
                             static_cast<QWidget*>(save_sync_folder),
                             static_cast<QWidget*>(save_sync_folder_button)}) {

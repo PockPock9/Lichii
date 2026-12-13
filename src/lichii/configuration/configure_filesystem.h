@@ -72,6 +72,7 @@ private:
 
     QGroupBox* save_sync_group{};
     QCheckBox* save_sync_enabled{};
+    QCheckBox* save_sync_ask_upload{};
     QComboBox* save_sync_backend{};
     QLabel* save_sync_folder_label{};
     QLineEdit* save_sync_folder{};
