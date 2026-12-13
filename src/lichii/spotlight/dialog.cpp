@@ -531,7 +531,11 @@ private:
         // Pills too wide for one row even on a wide card are stacked: squeezed, they cut their
         // labels.
         if (ButtonRowWidth() > MessageWideTextWidth) {
-            box->findChild<QDialogButtonBox*>()->setOrientation(Qt::Vertical);
+            auto* buttons = box->findChild<QDialogButtonBox*>();
+            buttons->setOrientation(Qt::Vertical);
+            // A vertical button box keeps its narrowest width; stacked pills span the card.
+            buttons->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+            buttons->setMinimumWidth(buttons->sizeHint().width());
         }
     }
 
@@ -588,6 +592,14 @@ private:
         if (label->heightForWidth(width) > 8 * label->fontMetrics().lineSpacing() ||
             ButtonRowWidth() > width) {
             width = MessageWideTextWidth;
+        }
+        // Stacked buttons span the icon and text columns; the text takes any width they need.
+        if (auto* buttons = box->findChild<QDialogButtonBox*>();
+            buttons && buttons->orientation() == Qt::Vertical) {
+            auto* icon_label = box->findChild<QLabel*>(QStringLiteral("qt_msgboxex_icon_label"));
+            const int icon_width =
+                icon_label && !icon_label->isHidden() ? icon_label->sizeHint().width() : 0;
+            width = std::max(width, buttons->minimumWidth() - icon_width);
         }
         const int title_height = title->isHidden() ? 0 : title->heightForWidth(width);
         label->setContentsMargins(0, title_height ? title_height + MessageTitleGap : 0, 0, 0);

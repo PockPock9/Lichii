@@ -226,7 +226,9 @@ void SyncCard::Set(SyncBadge::State state, const QString& title_text,
     title->setText(title_text);
     detail->setText(detail_text);
     detail->setVisible(!detail_text.isEmpty());
-    adjustSize();
+    // adjustSize measures the labels unwrapped; long game names wrap at the card's width.
+    layout()->activate();
+    resize(CardWidth, std::max(layout()->totalHeightForWidth(CardWidth), sizeHint().height()));
 }
 
 void SyncCard::paintEvent(QPaintEvent*) {

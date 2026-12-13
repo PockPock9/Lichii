@@ -186,6 +186,9 @@ void ConfigureFilesystem::BuildSaveSync() {
     save_sync_backend->addItem(tr("Cloud folder (iCloud Drive, OneDrive, Dropbox)"),
                                QStringLiteral("folder"));
     save_sync_backend->addItem(tr("WebDAV (Nextcloud, NAS, Koofr...)"), QStringLiteral("webdav"));
+    // The longest choice would set the page's narrowest width; the combo elides it instead.
+    save_sync_backend->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    save_sync_backend->setMinimumContentsLength(12);
     grid->addWidget(save_sync_backend, 1, 1, 1, 2);
 
     save_sync_folder_label = new QLabel(tr("Folder"), save_sync_group);
