@@ -9,6 +9,7 @@
 #include <utility>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
+#include <QGridLayout>
 #include <QLabel>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -25,8 +26,6 @@
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
 #include "input_common/main.h"
-#include "qt_common/config/qt_config.h"
-#include "ui_configure_input_player.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_input_player.h"
 #include "lichii/configuration/configure_input_player_widget.h"
@@ -37,6 +36,8 @@
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 #include "lichii/util/limitable_input_dialog.h"
+#include "qt_common/config/qt_config.h"
+#include "ui_configure_input_player.h"
 
 const std::array<std::string, ConfigureInputPlayer::ANALOG_SUB_BUTTONS_NUM>
     ConfigureInputPlayer::analog_sub_buttons{{
@@ -395,6 +396,50 @@ void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackag
     }
     analog_param.Set(button_name, input_param.Serialize());
 }
+} // namespace
+
+namespace {
+
+class BindingRow final : public QAbstractButton {
+public:
+    BindingRow(const QString& name, QPushButton* binding_) : binding{binding_} {
+        setText(name);
+        setFont(Spotlight::Font(15, 500));
+        setFocusPolicy(Qt::StrongFocus);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setFixedHeight(55);
+        setCursor(Qt::PointingHandCursor);
+        connect(this, &QAbstractButton::clicked, binding, &QPushButton::click);
+        connect(this, &QAbstractButton::clicked, this, [this] { update(); });
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        using namespace Spotlight;
+        QPainter painter(this);
+        painter.fillRect(rect(), underMouse() ? Color::RowHover() : Color::Fill());
+        painter.setPen(Color::Divider());
+        painter.drawLine(rect().bottomLeft(), rect().bottomRight());
+        if (HasKeyboardFocus(this)) {
+            painter.setPen(QPen(Color::Accent(), 2));
+            painter.drawRect(rect().adjusted(1, 1, -1, -1));
+        }
+        const QRect field = rect().adjusted(20, 0, -20, 0);
+        const int label =
+            std::min(field.width() * 2 / 3, fontMetrics().horizontalAdvance(text()) + 4);
+        painter.setPen(isEnabled() ? Color::Text() : Color::TextDisabled());
+        painter.drawText(field, Qt::AlignVCenter | Qt::AlignLeft,
+                         fontMetrics().elidedText(text(), Qt::ElideRight, label));
+        painter.setPen(isEnabled() ? Color::Accent() : Color::TextDisabled());
+        painter.drawText(
+            field, Qt::AlignVCenter | Qt::AlignRight,
+            fontMetrics().elidedText(binding->text(), Qt::ElideRight, field.width() - label - 12));
+    }
+
+private:
+    QPushButton* binding;
+};
+
 } // namespace
 
 InputBindingButton::InputBindingButton(QWidget* parent) : QPushButton(parent) {
@@ -1171,6 +1216,84 @@ void ConfigureInputPlayer::RestoreConfiguration() {
     emulated_controller->RestoreConfig();
 }
 
+void ConfigureInputPlayer::SetBindingListVisible(bool visible) {
+    ui->header->setVisible(!visible);
+    ui->body->setVisible(!visible);
+    if (!binding_list && visible) {
+        binding_list = new QWidget;
+        binding_list->setProperty("spotlightTransparent", true);
+        auto* grid = new QGridLayout(binding_list);
+        grid->setContentsMargins(0, 0, 0, 0);
+        grid->setSpacing(0);
+        grid->setColumnStretch(0, 1);
+        grid->setColumnStretch(1, 1);
+        int index = 0;
+        const auto add = [&](const QString& name, QPushButton* source) {
+            if (!source->isVisibleTo(ui->body)) {
+                return;
+            }
+            auto* row = new BindingRow(name, source);
+            grid->addWidget(row, index / 2, index % 2);
+            ++index;
+            row->setContextMenuPolicy(Qt::CustomContextMenu);
+            connect(row, &QWidget::customContextMenuRequested, this,
+                    [this, row, source](const QPoint& pos) {
+                        emit source->customContextMenuRequested(
+                            source->mapFromGlobal(row->mapToGlobal(pos)));
+                        emit BindingsChanged();
+                    });
+            const auto refresh = [row, source] {
+                row->setEnabled(source->isEnabled());
+                row->setAccessibleDescription(source->text());
+                row->update();
+            };
+            connect(this, &ConfigureInputPlayer::BindingsChanged, row, refresh);
+            refresh();
+        };
+        add(tr("A"), ui->buttonA);
+        add(tr("B"), ui->buttonB);
+        add(tr("X"), ui->buttonX);
+        add(tr("Y"), ui->buttonY);
+        add(ui->buttonMiscButtonsPlusGroup->title(), ui->buttonPlus);
+        add(tr("Minus"), ui->buttonMinus);
+        add(tr("L"), ui->buttonL);
+        add(ui->buttonShoulderButtonsRGroup->title(), ui->buttonR);
+        add(ui->buttonShoulderButtonsButtonZLGroup->title(), ui->buttonZL);
+        add(ui->buttonShoulderButtonsZRGroup->title(), ui->buttonZR);
+        add(tr("Left SL"), ui->buttonSLLeft);
+        add(tr("Left SR"), ui->buttonSRLeft);
+        add(tr("Right SL"), ui->buttonSLRight);
+        add(tr("Right SR"), ui->buttonSRRight);
+        add(tr("D-pad up"), ui->buttonDpadUp);
+        add(tr("D-pad down"), ui->buttonDpadDown);
+        add(tr("D-pad left"), ui->buttonDpadLeft);
+        add(tr("D-pad right"), ui->buttonDpadRight);
+        for (std::size_t stick = 0; stick < analog_map_buttons.size(); ++stick) {
+            const auto name = stick == 0 ? ui->LStick->title() : ui->RStick->title();
+            const auto& directions = analog_map_buttons[stick];
+            add(tr("%1 up").arg(name), directions[0]);
+            add(tr("%1 down").arg(name), directions[1]);
+            add(tr("%1 left").arg(name), directions[2]);
+            add(tr("%1 right").arg(name), directions[3]);
+        }
+        add(tr("Press left stick"), ui->buttonLStick);
+        add(tr("Press right stick"), ui->buttonRStick);
+        add(tr("Home"), ui->buttonHome);
+        add(tr("Capture"), ui->buttonScreenshot);
+        ui->main->addWidget(binding_list);
+        connect(ui->comboControllerType, &QComboBox::currentIndexChanged, binding_list, [this] {
+            const bool shown = !binding_list->isHidden();
+            delete binding_list;
+            binding_list = nullptr;
+            SetBindingListVisible(shown);
+        });
+    }
+    if (binding_list) {
+        binding_list->setVisible(visible);
+        emit BindingsChanged();
+    }
+}
+
 void ConfigureInputPlayer::showEvent(QShowEvent* event) {
     if (bottom_row == nullptr) {
         return;
@@ -1427,6 +1550,7 @@ void ConfigureInputPlayer::UpdateUI() {
         modifier_slider->setVisible(!is_controller);
         range_groupbox->setVisible(is_controller);
     }
+    emit BindingsChanged();
 }
 
 void ConfigureInputPlayer::SetConnectableControllers() {

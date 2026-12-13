@@ -20,7 +20,6 @@
 #include "core/hle/service/sm/sm.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
-#include "qt_common/qt_compat.h"
 #include "ui_configure_input.h"
 #include "ui_configure_input_advanced.h"
 #include "ui_configure_input_player.h"
@@ -155,11 +154,8 @@ void ConfigureInput::Initialize(InputCommon::InputSubsystem* input_subsystem,
                 &ConfigureInput::UpdateAllInputDevices);
         connect(player_controllers[i], &ConfigureInputPlayer::RefreshInputProfiles, this,
                 &ConfigureInput::UpdateAllInputProfiles, Qt::QueuedConnection);
-        connect(connected_controller_checkboxes[i], &QCheckBox::STATE_CHANGED,
-                [this, i](int state) {
-                    // Keep activated controllers synced with the "Connected Controllers" checkboxes
-                    player_controllers[i]->ConnectPlayer(state == Qt::Checked);
-                });
+        connect(connected_controller_checkboxes[i], &QCheckBox::toggled, player_controllers[i],
+                &ConfigureInputPlayer::ConnectPlayer);
 
         // Remove/hide all the elements that exceed max_players, if applicable.
         if (i >= max_players) {
@@ -252,6 +248,24 @@ ConfigureInputPlayer* ConfigureInput::Player(std::size_t player) const {
     return player_controllers[player];
 }
 
+QWidget* ConfigureInput::BindConsoleMode() {
+    auto* mode = new Spotlight::SegmentedControl({tr("Handheld"), tr("Docked")},
+                                                 Spotlight::SegmentedControl::Kind::Accent, 38);
+    const auto sync = [this, mode] {
+        const QSignalBlocker blocker(mode);
+        mode->SetCurrentIndex(ui->radioDocked->isChecked() ? 1 : 0);
+        mode->setEnabled(ui->radioDocked->isEnabled() || ui->radioUndocked->isEnabled());
+    };
+    connect(ui->radioDocked, &QAbstractButton::toggled, mode, sync);
+    connect(this, &ConfigureInput::DockedStateChanged, mode, sync);
+    connect(mode, &Spotlight::SegmentedControl::CurrentChanged, this, [this, sync](int index) {
+        (index == 1 ? ui->radioDocked : ui->radioUndocked)->click();
+        sync();
+    });
+    sync();
+    return mode;
+}
+
 QWidget* ConfigureInput::MappingPage() {
     if (mapping_page != nullptr) {
         return mapping_page;
@@ -299,7 +313,42 @@ QWidget* ConfigureInput::MappingPage() {
     };
     size_to_current();
     connect(ui->tabWidget, &QTabWidget::currentChanged, mapping_page, size_to_current);
-    layout->addWidget(players, 0, Qt::AlignLeft);
+    auto* actions = new QHBoxLayout;
+    actions->addWidget(players);
+    actions->addStretch();
+    auto* view = new Spotlight::PillButton(tr("Controller view"));
+    actions->addWidget(view);
+    auto* reset = new Spotlight::PillButton(tr("Restore defaults"),
+                                            QStringLiteral("arrow-counter-clockwise"));
+    actions->addWidget(reset);
+    layout->addLayout(actions);
+    for (int index = 0; index < static_cast<int>(player_count); ++index) {
+        auto* device = Player(index)->findChild<QComboBox*>(QStringLiteral("comboDevices"));
+        connect(device, &QComboBox::currentIndexChanged, reset,
+                [this, index, reset](int selection) {
+                    if (ui->tabWidget->currentIndex() == index) {
+                        reset->setEnabled(selection > 0);
+                    }
+                });
+    }
+    const auto show_bindings = [this, view, reset](int index) {
+        if (index < 0 || index >= static_cast<int>(player_count)) {
+            return;
+        }
+        auto* player = Player(index);
+        player->SetBindingListVisible(!view->isChecked());
+        auto* device = player->findChild<QComboBox*>(QStringLiteral("comboDevices"));
+        reset->setEnabled(device->currentIndex() > 0);
+    };
+    view->setCheckable(true);
+    connect(view, &QAbstractButton::toggled, this, [this, view, show_bindings](bool diagram) {
+        view->setText(diagram ? tr("Button list") : tr("Controller view"));
+        show_bindings(ui->tabWidget->currentIndex());
+    });
+    connect(ui->tabWidget, &QTabWidget::currentChanged, mapping_page, show_bindings);
+    connect(reset, &QAbstractButton::clicked, this,
+            [this] { Player(ui->tabWidget->currentIndex())->RestoreDefaults(); });
+    show_bindings(ui->tabWidget->currentIndex());
     for (auto* tab : player_tabs) {
         tab->setProperty("spotlightTransparent", true);
     }

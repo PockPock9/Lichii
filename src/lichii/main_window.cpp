@@ -5279,6 +5279,10 @@ auto CaptureGameListPresentation() {
 } // namespace
 
 void MainWindow::OnConfigure() {
+    OpenGlobalConfiguration(false);
+}
+
+void MainWindow::OpenGlobalConfiguration(bool profiles) {
     const auto old_theme = UISettings::values.theme;
     const bool old_discord_presence = UISettings::values.enable_discord_presence.GetValue();
     const auto old_library = CaptureGameListScanSettings();
@@ -5298,6 +5302,27 @@ void MainWindow::OnConfigure() {
     ConfigureDialog configure_dialog(this, hotkey_registry, input_subsystem.get(),
                                      vk_device_records, *QtCommon::system, *config,
                                      !multiplayer_state->IsHostingPublicRoom());
+    if (profiles) {
+        configure_dialog.ShowProfiles();
+    }
+    const auto selected = game_list->SelectedGame();
+    if (emulation_running) {
+        configure_dialog.SetGameScope(tr("Running game"), [this] {
+            QTimer::singleShot(0, this, &MainWindow::OnConfigurePerGame);
+        });
+    } else if (selected.isValid()) {
+        const auto file = selected.data(GameListItemPath::FullPathRole).toString();
+        const auto id = selected.data(GameListItemPath::ProgramIdRole).toULongLong();
+        const auto title = selected.data(GameListItemPath::TitleRole).toString();
+        configure_dialog.SetGameScope(
+            title.isEmpty() ? QFileInfo(file).completeBaseName() : title, [this, id, file] {
+                QTimer::singleShot(0, this, [this, id, file] {
+                    OnGameListOpenPerGameProperties(id, file.toStdString());
+                });
+            });
+    } else {
+        configure_dialog.SetGameScope({}, {});
+    }
     connect(&configure_dialog, &ConfigureDialog::LanguageChanged, this,
             &MainWindow::OnLanguageChanged);
     connect(&configure_dialog, &ConfigureDialog::OpenGameFolderRequested, this,
@@ -5786,6 +5811,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     Settings::SetConfiguringGlobal(false);
     ConfigurePerGame dialog(this, title_id, file_name, vk_device_records, *QtCommon::system);
     dialog.LoadFromFile(Core::GetGameFileFromPath(QtCommon::vfs, file_name));
+    connect(&dialog, &ConfigurePerGame::GlobalSettingsRequested, this, [this](bool profiles) {
+        QTimer::singleShot(0, this, [this, profiles] { OpenGlobalConfiguration(profiles); });
+    });
     // Artwork saved here wins over a SteamGridDB lookup still running for the game.
     connect(&dialog, &ConfigurePerGame::CustomArtworkChanged, game_list,
             &GameList::OnCustomArtworkChanged);

@@ -88,6 +88,7 @@ public:
 
     /// Updates the list of controller profiles.
     void UpdateInputProfiles();
+    void SetBindingListVisible(bool visible);
 
     /// Restore all buttons to their default values.
     void RestoreDefaults();
@@ -99,6 +100,7 @@ public:
     QString DeviceName() const;
 
 signals:
+    void BindingsChanged();
     /// Emitted when this controller is (dis)connected by the user.
     void Connected(bool connected);
     /// Emitted when the Handheld mode is selected (undocked with dual joycons attached).
@@ -223,6 +225,7 @@ private:
 
     /// The binding that waits for input while input_setter is set.
     InputBindingButton* waiting_button{};
+    QWidget* binding_list = nullptr;
 
     /// Whether ArrangeColumns stacked the side columns, once it has run.
     std::optional<bool> narrow_columns;
