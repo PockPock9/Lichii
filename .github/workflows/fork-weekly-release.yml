@@ -1,0 +1,54 @@
+name: fork-weekly-release
+
+# For a fork that carries its own changes on one branch: every Monday, publishes a release of that
+# branch with release-binaries, unless the newest release already has its head.
+on:
+  schedule:
+    - cron: "37 6 * * 1"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: Release even when the newest release has the branch's head
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-weekly-release
+  cancel-in-progress: false
+
+env:
+  FORK_BRANCH: feature/save-sync
+
+jobs:
+  release:
+    name: Start the weekly release
+    if: github.repository != 'zortos293/Lichii'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - name: Start release-binaries when the branch moved
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FORCE: ${{ inputs.force && 'true' || 'false' }}
+        run: |
+          head=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${FORK_BRANCH}" --jq .sha)
+          tag=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --limit 1 \
+            --json tagName --jq '.[0].tagName // empty')
+          released=""
+          if [ -n "$tag" ]; then
+            released=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${tag}" --jq .sha)
+          fi
+          echo "${FORK_BRANCH} is at ${head}; the newest release (${tag:-none}) is at ${released:-none}."
+          if [ "$head" = "$released" ] && [ "$FORCE" != "true" ]; then
+            echo "Nothing new to release."
+            exit 0
+          fi
+          gh workflow run release-binaries.yml --repo "$GITHUB_REPOSITORY" --ref "$FORK_BRANCH" \
+            -f publish_release=true -f include_whats_new=false -f nsight_aftermath=false \
+            -f pgo_train=false -f nightly=false
+          echo "Started release-binaries for ${FORK_BRANCH} at ${head}."

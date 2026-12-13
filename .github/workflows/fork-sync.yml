@@ -1,0 +1,99 @@
+name: fork-sync
+
+# For a fork that carries its own changes on one branch: every 3 days, brings the fork's nx2 up to
+# the main repository's nx2 and merges it into that branch. A merge that conflicts stops the sync
+# and opens an issue; nothing is force-pushed.
+#
+# Pushing upstream's workflow changes needs a token with the "workflow" permission: store a
+# fine-grained token (Contents and Workflows: read and write, on this repository) as the
+# SYNC_TOKEN secret. Without it the sync uses GITHUB_TOKEN, which GitHub refuses whenever upstream
+# changed a file in .github/workflows.
+on:
+  schedule:
+    - cron: "23 5 */3 * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-sync
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: zortos293/Lichii
+  UPSTREAM_BRANCH: nx2
+  MIRROR_BRANCH: nx2
+  FORK_BRANCH: feature/save-sync
+
+jobs:
+  sync:
+    name: Sync with the main repository
+    if: github.repository != 'zortos293/Lichii'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - name: Check out the fork's branch
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.FORK_BRANCH }}
+          fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+
+      - name: Fetch the main repository
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM}.git"
+          git fetch --no-tags upstream "${UPSTREAM_BRANCH}"
+          git fetch --no-tags origin "${MIRROR_BRANCH}"
+
+      - name: Bring the fork's nx2 up to the main repository
+        run: |
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" "origin/${MIRROR_BRANCH}"; then
+            echo "${MIRROR_BRANCH} already has the main repository's ${UPSTREAM_BRANCH}."
+          elif git merge-base --is-ancestor "origin/${MIRROR_BRANCH}" "upstream/${UPSTREAM_BRANCH}"; then
+            git push origin "refs/remotes/upstream/${UPSTREAM_BRANCH}:refs/heads/${MIRROR_BRANCH}"
+          else
+            echo "::warning::The fork's ${MIRROR_BRANCH} has commits the main repository lacks; it was left as it is."
+          fi
+
+      - name: Merge the main repository into the fork's branch
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" HEAD; then
+            echo "${FORK_BRANCH} already has the main repository's ${UPSTREAM_BRANCH}."
+            exit 0
+          fi
+          if ! git merge --no-edit -m "Merge ${UPSTREAM}@${UPSTREAM_BRANCH} into ${FORK_BRANCH}" \
+              "upstream/${UPSTREAM_BRANCH}"; then
+            {
+              echo "files<<EOF"
+              git diff --name-only --diff-filter=U
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            git merge --abort
+            echo "conflict=true" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+          git push origin "HEAD:${FORK_BRANCH}"
+
+      - name: Report a conflict
+        if: failure() && steps.merge.outputs.conflict == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FILES: ${{ steps.merge.outputs.files }}
+        run: |
+          title="Sync with ${UPSTREAM} needs a manual merge"
+          body=$(printf 'Merging %s@%s into %s conflicts in:\n\n```\n%s\n```\n\nMerge it by hand and push; the next sync goes on from there.\n\n%s' \
+            "$UPSTREAM" "$UPSTREAM_BRANCH" "$FORK_BRANCH" "$FILES" \
+            "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")
+          existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"$title\"" \
+            --json number --jq '.[0].number')
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --body "$body"
+          fi

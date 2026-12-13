@@ -193,6 +193,14 @@ protected:
         case QEvent::DynamicPropertyChange:
             Update();
             return false;
+        case QEvent::ParentChange:
+            // QMessageBox::setWindowModality reparents the box with plain dialog flags, which
+            // would give the card a system frame around a black window.
+            if (!dialog->testAttribute(Qt::WA_WState_Created) &&
+                !dialog->windowFlags().testFlag(Qt::FramelessWindowHint)) {
+                dialog->overrideWindowFlags(dialog->windowFlags() | Qt::FramelessWindowHint);
+            }
+            return false;
         case QEvent::Show:
             if (box) {
                 PrepareMessageBox();
