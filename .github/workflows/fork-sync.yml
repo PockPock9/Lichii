@@ -53,13 +53,17 @@ jobs:
           if git merge-base --is-ancestor "upstream/${UPSTREAM_BRANCH}" "origin/${MIRROR_BRANCH}"; then
             echo "${MIRROR_BRANCH} already has the main repository's ${UPSTREAM_BRANCH}."
           elif git merge-base --is-ancestor "origin/${MIRROR_BRANCH}" "upstream/${UPSTREAM_BRANCH}"; then
-            git push origin "refs/remotes/upstream/${UPSTREAM_BRANCH}:refs/heads/${MIRROR_BRANCH}"
+            git push origin "refs/remotes/upstream/${UPSTREAM_BRANCH}:refs/heads/${MIRROR_BRANCH}" || {
+              echo "::error::Pushing ${MIRROR_BRANCH} failed. If GitHub refused a workflow change, add the SYNC_TOKEN secret (see the top of fork-sync.yml)."
+              exit 1
+            }
           else
             echo "::warning::The fork's ${MIRROR_BRANCH} has commits the main repository lacks; it was left as it is."
           fi
 
       - name: Merge the main repository into the fork's branch
         id: merge
+        if: ${{ !cancelled() }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -78,7 +82,10 @@ jobs:
             echo "conflict=true" >> "$GITHUB_OUTPUT"
             exit 1
           fi
-          git push origin "HEAD:${FORK_BRANCH}"
+          git push origin "HEAD:${FORK_BRANCH}" || {
+            echo "::error::Pushing ${FORK_BRANCH} failed. If GitHub refused a workflow change, add the SYNC_TOKEN secret (see the top of fork-sync.yml)."
+            exit 1
+          }
 
       - name: Report a conflict
         if: failure() && steps.merge.outputs.conflict == 'true'
