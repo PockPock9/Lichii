@@ -1419,7 +1419,8 @@ StoreResult TestConnection(const std::string& url, const std::string& user) {
 
 std::unique_ptr<Store> MakeConfiguredStore(std::string& error) {
     const auto& backend = Settings::values.save_sync_backend.GetValue();
-    if (backend == "folder") {
+    // A local network sync is a folder Syncthing shares between the devices.
+    if (backend == "folder" || backend == "lan") {
         const auto& folder = Settings::values.save_sync_folder.GetValue();
         if (folder.empty()) {
             error = "Choose a save sync folder in Settings > Filesystem.";

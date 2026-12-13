@@ -94,6 +94,7 @@ private:
     Spotlight::SyncBadge* save_sync_badge{};
     QPushButton* google_sign_in{};
     QLabel* save_sync_help{};
+    QLabel* save_sync_folder_hint{};
     QLabel* save_sync_last{};
     QPushButton* save_sync_now{};
     QFutureWatcher<SaveSync::Summary> sync_now_watcher;

@@ -182,17 +182,16 @@ void ConfigureFilesystem::BuildSaveSync() {
     save_sync_backend = new QComboBox(save_sync_group);
     save_sync_backend->setObjectName(QStringLiteral("save_sync_backend"));
     save_sync_backend->addItem(tr("Google Drive"), QStringLiteral("google_drive"));
-    save_sync_backend->addItem(tr("WebDAV (Nextcloud, NAS, Koofr...)"), QStringLiteral("webdav"));
-    save_sync_backend->addItem(tr("A synced folder (Syncthing, iCloud Drive...)"),
+    save_sync_backend->addItem(tr("Local network (Wi-Fi), no cloud"), QStringLiteral("lan"));
+    save_sync_backend->addItem(tr("Cloud folder (iCloud Drive, OneDrive, Dropbox)"),
                                QStringLiteral("folder"));
+    save_sync_backend->addItem(tr("WebDAV (Nextcloud, NAS, Koofr...)"), QStringLiteral("webdav"));
     grid->addWidget(save_sync_backend, 1, 1, 1, 2);
 
     save_sync_folder_label = new QLabel(tr("Folder"), save_sync_group);
     grid->addWidget(save_sync_folder_label, 2, 0);
     save_sync_folder = new QLineEdit(save_sync_group);
     save_sync_folder->setObjectName(QStringLiteral("save_sync_folder"));
-    save_sync_folder->setPlaceholderText(
-        tr("A folder Syncthing, iCloud Drive, OneDrive or Dropbox keeps in sync"));
     grid->addWidget(save_sync_folder, 2, 1);
     save_sync_folder_button = new QToolButton(save_sync_group);
     save_sync_folder_button->setText(QStringLiteral("..."));
@@ -265,7 +264,12 @@ void ConfigureFilesystem::BuildSaveSync() {
            "using it, and if both saves changed it lets you choose which to keep. The save "
            "replaced is kept in the save_sync_backups folder. Saves follow the profile you "
            "play with on each computer."));
-    grid->addWidget(save_sync_help, 11, 0, 1, 3);
+    grid->addWidget(save_sync_help, 12, 0, 1, 3);
+
+    save_sync_folder_hint = new QLabel(save_sync_group);
+    save_sync_folder_hint->setWordWrap(true);
+    save_sync_folder_hint->setOpenExternalLinks(true);
+    grid->addWidget(save_sync_folder_hint, 11, 0, 1, 3);
     grid->setColumnStretch(1, 1);
 
     ui->verticalLayout_3->addWidget(save_sync_group);
@@ -358,7 +362,8 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
     const bool enabled = save_sync_enabled->isChecked();
     const auto backend = save_sync_backend->currentData().toString();
     const bool google = backend == QStringLiteral("google_drive");
-    const bool folder = backend == QStringLiteral("folder");
+    const bool lan = backend == QStringLiteral("lan");
+    const bool folder = lan || backend == QStringLiteral("folder");
     const bool webdav = backend == QStringLiteral("webdav");
     const bool checking = webdav_watcher.isRunning();
     const bool busy = google_watcher.isRunning();
@@ -369,6 +374,21 @@ void ConfigureFilesystem::UpdateSaveSyncControls() {
                             static_cast<QWidget*>(save_sync_folder_button)}) {
         widget->setVisible(folder);
         widget->setEnabled(enabled);
+    }
+    save_sync_folder_hint->setVisible(folder);
+    if (lan) {
+        save_sync_folder->setPlaceholderText(tr("A folder Syncthing shares between your devices"));
+        save_sync_folder_hint->setText(
+            tr("Saves go straight from one computer to the other over your home network, "
+               "without any cloud. Install the free app <a href=\"https://syncthing.net\">"
+               "Syncthing</a> on each computer, share one folder between them, and choose that "
+               "folder here on each computer. Saves copy across while both computers are on."));
+    } else if (folder) {
+        save_sync_folder->setPlaceholderText(
+            tr("A folder in iCloud Drive, OneDrive or Dropbox"));
+        save_sync_folder_hint->setText(
+            tr("Choose a folder inside iCloud Drive, OneDrive or Dropbox on each computer. "
+               "Their app uploads your saves, so the other computer can be off."));
     }
     for (QWidget* widget :
          {static_cast<QWidget*>(webdav_url_label), static_cast<QWidget*>(webdav_url),

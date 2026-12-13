@@ -15,6 +15,7 @@
 
 #include "common/fs/path_util.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "common/uuid.h"
 #include "frontend_common/save_sync.h"
 
@@ -546,4 +547,27 @@ TEST_CASE("Save sync shows no impossible save times from another device", "[fron
               fs::file_time_type::clock::now());
     REQUIRE(store.GetMeta(TitleId, meta).ok);
     REQUIRE(meta->modified_ms == 1700000000000);
+}
+
+TEST_CASE("Save sync over the local network keeps saves in the shared folder",
+          "[frontend_common]") {
+    Sandbox sandbox;
+    const auto backend = Settings::values.save_sync_backend.GetValue();
+    const auto folder = Settings::values.save_sync_folder.GetValue();
+    SCOPE_EXIT {
+        Settings::values.save_sync_backend = backend;
+        Settings::values.save_sync_folder = folder;
+    };
+    Settings::values.save_sync_backend = std::string("lan");
+    Settings::values.save_sync_folder = std::string();
+    std::string error;
+    REQUIRE(SaveSync::MakeConfiguredStore(error) == nullptr);
+    REQUIRE(!error.empty());
+
+    const auto shared = sandbox.root / "Syncthing";
+    Settings::values.save_sync_folder = Common::FS::PathToUTF8String(shared);
+    error.clear();
+    const auto store = SaveSync::MakeConfiguredStore(error);
+    REQUIRE(store != nullptr);
+    REQUIRE(store->Where() == Common::FS::PathToUTF8String(shared / "Lichii Save Sync"));
 }

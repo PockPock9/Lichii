@@ -8456,6 +8456,9 @@ void MainWindow::HideSaveSyncToast() {
 
 QString MainWindow::SaveSyncPlace() const {
     const auto& backend = Settings::values.save_sync_backend.GetValue();
+    if (backend == "lan") {
+        return tr("your shared folder");
+    }
     if (backend == "folder") {
         return tr("your sync folder");
     }

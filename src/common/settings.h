@@ -1068,11 +1068,11 @@ struct Values {
     // Save sync: copies each game's save to shared storage when it stops and takes the newer
     // copy before it starts, so the same saves follow the player between devices.
     Setting<bool> save_sync_enabled{linkage, false, "save_sync_enabled", Category::DataStorage};
-    // "google_drive", "folder" or "webdav".
+    // "google_drive", "lan", "folder" or "webdav".
     Setting<std::string> save_sync_backend{linkage, "google_drive", "save_sync_backend",
                                            Category::DataStorage};
-    // For the folder backend: a folder a sync app (Google Drive, iCloud Drive, OneDrive,
-    // Dropbox, Syncthing...) keeps the same on every device.
+    // For the lan and folder backends: a folder Syncthing (lan) or a cloud app (folder: iCloud
+    // Drive, OneDrive, Dropbox...) keeps the same on every device.
     Setting<std::string> save_sync_folder{linkage, std::string(), "save_sync_folder",
                                           Category::DataStorage};
     // For the WebDAV backend: the folder's address and the user name. The password is kept in
