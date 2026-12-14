@@ -9,9 +9,11 @@
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/hle/service/filesystem/filesystem.h"
+#include "core/loader/loader.h"
 #include <algorithm>
 #include <array>
 #include <core/hle/service/am/frontend/applet_mii_edit.h>
+#include <optional>
 #include <string>
 
 #include "core/hle/result.h"
@@ -79,6 +81,30 @@ inline bool CheckFirmwarePresence(Core::System &system)
     }
 
     return true;
+}
+
+/**
+ * \brief Checks whether prod.keys can decrypt the installed firmware.
+ * Keys dumped from older firmware lack the newer firmware's key generation. Lichii then falls
+ * back to its built-in system archives, so games run but draw text with the built-in fonts.
+ * \param system The system to check firmware on.
+ * \return The key generation the keys lack, or nullopt when they decrypt the firmware or no
+ * firmware is installed.
+ */
+inline std::optional<u8> FirmwareNeedsNewerKeys(Core::System &system)
+{
+    auto bis_system = system.GetFileSystemController().GetSystemNANDContents();
+    if (!bis_system) {
+        return std::nullopt;
+    }
+    // The system version and standard font archives, which every game reads.
+    for (const u64 id : {0x0100000000000809ULL, 0x0100000000000811ULL}) {
+        const auto nca = bis_system->GetEntry(id, FileSys::ContentRecordType::Data);
+        if (nca && nca->GetStatus() == Loader::ResultStatus::ErrorMissingKeyAreaKey) {
+            return nca->GetKeyGeneration();
+        }
+    }
+    return std::nullopt;
 }
 
 /**

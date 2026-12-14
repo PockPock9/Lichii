@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <atomic>
+
 #include "common/string_util.h"
 #include "core/file_sys/fssrv/fssrv_sf_path.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -12,11 +14,19 @@
 
 namespace Service::FileSystem {
 
+namespace {
+std::atomic<u64> save_data_commits{0};
+} // namespace
+
+u64 SaveDataCommitCount() {
+    return save_data_commits.load(std::memory_order_relaxed);
+}
+
 IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
                          bool is_save_data)
     : ServiceFramework{system_, "IFileSystem"},
       backend{std::make_unique<FileSys::Fsa::IFileSystem>(dir_, is_save_data)},
-      size_getter{std::move(size_getter_)} {
+      size_getter{std::move(size_getter_)}, counts_commits{is_save_data} {
     static const FunctionInfo functions[] = {
         {0, D<&IFileSystem::CreateFile>, "CreateFile"},
         {1, D<&IFileSystem::DeleteFile>, "DeleteFile"},
@@ -136,7 +146,11 @@ Result IFileSystem::GetEntryType(
 
 Result IFileSystem::Commit() {
     LOG_DEBUG(Service_FS, "called");
-    R_RETURN(backend->Commit());
+    const Result result = backend->Commit();
+    if (counts_commits && result.IsSuccess()) {
+        save_data_commits.fetch_add(1, std::memory_order_relaxed);
+    }
+    R_RETURN(result);
 }
 
 Result IFileSystem::GetFreeSpaceSize(

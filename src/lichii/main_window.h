@@ -36,6 +36,7 @@
 #include "qt_common/util/game.h"
 #include "lichii/compatibility_report.h"
 #include "lichii/hotkeys.h"
+#include "lichii/spotlight/sync_status.h"
 #include "lichii/user_data_migration.h"
 
 #ifdef Q_OS_WIN
@@ -130,6 +131,13 @@ class VfsFilesystem;
 namespace InputCommon {
 class InputSubsystem;
 }
+
+namespace SaveSync {
+struct Offer;
+struct Result;
+class Store;
+enum class Choice;
+} // namespace SaveSync
 
 namespace Service::AM {
 struct FrontendAppletParameters;
@@ -582,10 +590,61 @@ private:
                       QMessageBox::StandardButtons(QMessageBox::Yes | QMessageBox::No),
                   QMessageBox::StandardButton defaultButton = QMessageBox::NoButton);
 
+    /// Save sync: before the game loads (blocking, with progress), sends this device's save, or
+    /// asks before another device's save replaces it.
+    void SyncSaveBeforeBoot(u64 title_id, const QString& title_name);
+    /// Save sync: sends the save of the game that just stopped, in the background (blocking while
+    /// Lichii closes); asks first when the synced save changed on another device meanwhile, and
+    /// with save_sync_ask_upload before sending at all.
+    void SyncSaveAfterStop();
+    /// Reports, or asks about, the sync after a game stopped.
+    void FinishSaveSyncAfterStop(const SaveSync::Result& result,
+                                 std::shared_ptr<SaveSync::Store> store, u64 title_id,
+                                 Common::UUID user, const QString& title_name);
+    /// Syncs a stopped game again with the player's answer, then reports how it went.
+    void RunSaveSyncAnswer(std::shared_ptr<SaveSync::Store> store, u64 title_id,
+                           Common::UUID user, const QString& title_name,
+                           std::optional<SaveSync::Choice> choice);
+    /// Asks the player whether this device's changed save should be uploaded.
+    bool AskSaveSyncUpload(const SaveSync::Offer& offer, const QString& title_name);
+    /// Asks the player whether another device's save should replace this one's.
+    SaveSync::Choice AskSaveSyncChoice(const SaveSync::Offer& offer, const QString& title_name,
+                                       bool before_play);
+    /// While a game runs: sends its save once the game has committed it and gone quiet.
+    void SyncSaveWhilePlaying();
+    /// Waits for a background save upload, so closing Lichii or starting a game can't cut it off.
+    void WaitForSaveSync();
+    /// Syncs every game's save in the background: at startup and after Settings closes, so
+    /// saves made before sync was on, and games not started yet, are synced too.
+    void StartSaveSyncAll();
+    /// The bottom status bar is hidden in this UI: save sync problems need a visible window.
+    void ShowSaveSyncProblem(const QString& message);
+    /// The save sync toast in the window's corner; hold_ms < 0 keeps it up (still syncing).
+    void ShowSaveSyncToast(Spotlight::SyncBadge::State state, const QString& title,
+                           const QString& detail = {}, int hold_ms = 3200);
+    void HideSaveSyncToast();
+    /// "Google Drive" or "your sync folder", for the sync messages.
+    QString SaveSyncPlace() const;
+
     std::unique_ptr<Ui::MainWindow> ui;
 
     std::unique_ptr<DiscordRPC::DiscordInterface> discord_rpc;
     std::unique_ptr<PlayTime::PlayTimeManager> play_time_manager;
+
+    // The game and profile whose save is synced when the running game stops; 0 when none.
+    u64 save_sync_title_id{};
+    QString save_sync_title_name;
+    QTimer save_sync_play_timer;
+    Spotlight::SyncToast* save_sync_toast = nullptr;
+    /// Save commits last seen and last sent, and when each happened.
+    u64 save_sync_commits_seen{};
+    /// Save commits when the game started: none since means the session saved nothing.
+    u64 save_sync_commits_boot{};
+    u64 save_sync_commits_sent{};
+    std::chrono::steady_clock::time_point save_sync_commit_time{};
+    std::chrono::steady_clock::time_point save_sync_sent_time{};
+    Common::UUID save_sync_user{};
+    QFutureWatcher<void> save_sync_watcher;
     std::shared_ptr<InputCommon::InputSubsystem> input_subsystem;
 
 #ifdef ENABLE_UPDATE_CHECKER
@@ -694,6 +753,8 @@ private:
     QMetaObject::Connection startup_qlaunch_connection;
     QMetaObject::Connection library_launch_connection;
     bool close_pending = false;
+    /// Closing on a SIGTERM: nobody may be there to answer a question.
+    bool close_unattended = false;
     // The "Close Lichii?" card while it is shown (ConfirmClose)
     QPointer<QDialog> close_confirmation;
     // The path to the game currently running

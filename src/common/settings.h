@@ -1066,6 +1066,36 @@ struct Values {
                                              Category::DataStorage};
     std::vector<std::string> external_content_dirs;
 
+    // Save sync: copies each game's save to shared storage when it stops and takes the newer
+    // copy before it starts, so the same saves follow the player between devices.
+    Setting<bool> save_sync_enabled{linkage, false, "save_sync_enabled", Category::DataStorage};
+    // Ask before sending a save that changed on this device when a game stops, and send nothing
+    // while it plays or when Lichii opens: a game only opened then can't replace a save another
+    // device made.
+    Setting<bool> save_sync_ask_upload{linkage, true, "save_sync_ask_upload",
+                                       Category::DataStorage};
+    // "google_drive", "lan", "folder" or "webdav".
+    Setting<std::string> save_sync_backend{linkage, "google_drive", "save_sync_backend",
+                                           Category::DataStorage};
+    // For the lan and folder backends: a folder Syncthing (lan) or a cloud app (folder: iCloud
+    // Drive, OneDrive, Dropbox...) keeps the same on every device.
+    Setting<std::string> save_sync_folder{linkage, std::string(), "save_sync_folder",
+                                          Category::DataStorage};
+    // For the WebDAV backend: the folder's address and the user name. The password is kept in
+    // save_sync_webdav.json in the config folder, encrypted on Windows, never in this file.
+    Setting<std::string> save_sync_webdav_url{linkage, std::string(), "save_sync_webdav_url",
+                                              Category::DataStorage};
+    Setting<std::string> save_sync_webdav_user{linkage, std::string(), "save_sync_webdav_user",
+                                               Category::DataStorage};
+    // OAuth client of type "Desktop app" from the player's own Google Cloud project. Google
+    // treats a desktop client's secret as public; it is still required by the token endpoint.
+    Setting<std::string> save_sync_google_client_id{linkage, std::string(),
+                                                    "save_sync_google_client_id",
+                                                    Category::DataStorage};
+    Setting<std::string> save_sync_google_client_secret{linkage, std::string(),
+                                                        "save_sync_google_client_secret",
+                                                        Category::DataStorage};
+
     // Debugging
     bool record_frame_times;
     Setting<bool> use_gdbstub{linkage, false, "use_gdbstub", Category::Debugging};
